@@ -16,11 +16,11 @@
   (window.atlasHooks ||= []).push(() => {
     const byCode = codeToLoose();
     frames().forEach((fr) => {
-      addEnt("frame:" + fr.id, "map frame", { level: fr.level, area: fr.area, story: fr.story, refs: fr.refs }, fr.title, null);
+      addEnt("frame:" + fr.id, "map frame", { level: fr.level, area: fr.area, story: fr.story, refs: fr.refs, _from: fr._from, _from_title: fr._from_title }, fr.title, null);
       (fr.lanes || []).forEach((ln) => (ln.nodes || []).forEach((n) => {
         const a = `map:${fr.id}/${n.id}`;
         addEnt(a, "map box", { kind: TYPE_LABEL[n.type] || n.type, text: n.text, frame: fr.title, lane: ln.title, step: n.step, bind: n.bind,
-          opens: n.opens, loose: n.loose, refs: n.refs, _frame: fr.id, _node: n.id }, n.title, n.status || (n.dashed ? "planned" : null));
+          opens: n.opens, loose: n.loose, refs: n.refs, code: n.code, fn: n.fn, _frame: fr.id, _node: n.id, _from: fr._from, _from_title: fr._from_title }, n.title, n.status || (n.dashed ? "planned" : null));
         if (n.bind && S.ent[n.bind]) relate(a, n.bind, "is");
         (n.loose || []).forEach((c) => byCode[c] && relate(a, "loose:" + byCode[c].id, "loose end"));
       }));
@@ -112,7 +112,7 @@
     const a = `map:${fid}/${n.id}`, b = n.bind && S.ent[n.bind];
     const loose = (n.loose || []).map((c) => { const it = byCode[c]; return `<span class="lpill" ${it ? open("loose:" + it.id) : ""} title="${esc(it?.title || c)}">${esc(c)}${it ? "  " + esc(it.title.slice(0, 34)) + (it.title.length > 34 ? "…" : "") : ""}</span>`; }).join("");
     return `<div class="mn t-${esc(n.type || "code")} ${n.dashed ? "dashed" : ""}" id="mn-${esc(fid)}-${esc(n.id)}" style="left:${p.x}px;top:${p.y}px;width:${p.w}px;height:${p.h}px" ${open(a)}>
-      ${n.step ? `<span class="mn-step">${n.step}</span>` : ""}
+      ${n.step ? `<span class="mn-step">${n.step}</span>` : ""}${codeBtn(a, "mn-code")}${fnBtn(a, "mn-code flowbtn")}
       ${n.opens ? `<span class="mn-open" data-fly="${esc(n.opens)}" title="Open: ${esc(S.ent["frame:" + n.opens]?.title || n.opens)}">⤵</span>` : ""}
       <div class="mn-t">${esc(n.title)}</div><div class="mn-x">${md(n.text || "")}</div>
       <div class="mn-foot">${n.status ? `<span class="spill sp-${esc(n.status)}">${esc(n.status.toUpperCase())}</span>` : ""}${b && b.status && !n.status ? `<span class="spill sp-${esc(norm(b.status))}">${esc(String(b.status).toUpperCase())}</span>` : ""}${liveText(n.bind)}${cnt(a)}${window.atlasNodeExtra ? window.atlasNodeExtra(fid, n) : ""}</div>
@@ -128,7 +128,7 @@
     placeLabels(edges, L);
     return `<div class="mf lvl${fr.level || 0}" id="mf-${esc(fr.id)}" style="width:${L.w + PAD * 2}px">
       <div class="mf-head">
-        <div class="mf-kicker">${esc(lvlName(fr.level))} · ${esc(fr.area || "")} ${cnt("frame:" + fr.id)}</div>
+        <div class="mf-kicker">${esc(lvlName(fr.level))} · ${esc(fr.area || "")} ${fromPill(fr)} ${cnt("frame:" + fr.id)}</div>
         <h1>${esc(fr.title)}</h1><p>${md(fr.story || "")}</p>
         <div class="mf-actions">${st ? `<button class="btn primary" data-tour="${esc(fr.id)}">▶ Walk through · ${st} steps</button>` : ""}
           ${fr.parent && M.byId[fr.parent] ? `<button class="btn" data-fly="${esc(fr.parent)}">↑ ${esc(M.byId[fr.parent].title)}</button>` : ""}
@@ -225,7 +225,7 @@
     };
     M.anim = requestAnimationFrame(step);
   }
-  function flyFrame(id) { const f = M.byId[id]; if (!f) return; flyTo(fitRect({ x: f._x, y: f._y, w: f._w, h: f._h }, 30)); history.replaceState(null, "", "#/map/" + id); markPanel(id); }
+  function flyFrame(id) { const f = M.byId[id]; if (!f) return; flyTo(fitRect({ x: f._x, y: f._y, w: f._w, h: f._h }, 30)); setHash("#/map/" + id); markPanel(id); }
   function fitAll() { const fs = frames(); if (!fs.length) return; const x0 = Math.min(...fs.map((f) => f._x)), y0 = Math.min(...fs.map((f) => f._y)), x1 = Math.max(...fs.map((f) => f._x + f._w)), y1 = Math.max(...fs.map((f) => f._y + f._h)); flyTo(fitRect({ x: x0, y: y0, w: x1 - x0, h: y1 - y0 }, 40)); }
   function nodeRect(fid, nid) {
     const f = M.byId[fid]; const p = f && f._layout.pos[nid]; if (!p) return null;
@@ -360,7 +360,7 @@
       M.cam = { k, x: mx - ((mx - M.cam.x) * k) / M.cam.k, y: my - ((my - M.cam.y) * k) / M.cam.k }; apply();
     }, { passive: false });
     on(v, "pointerdown", (e) => {
-      if (e.target.closest("#mappanel,#maptools,#mapmini,#maptour,#mapcur,button,.mn-open,.lpill,a,.mel,.mconnl,[data-mpop],#xpop")) return;
+      if (e.target.closest("#mappanel,#maptools,#mapmini,#maptour,#mapcur,button,.mn-open,.mn-code,.lpill,a,.mel,.mconnl,[data-mpop],#xpop")) return;
       ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY }); moved = false; cancelAnimationFrame(M.anim);
       if (ptrs.size === 1) drag = { x: e.clientX, y: e.clientY, cx: M.cam.x, cy: M.cam.y };
       if (ptrs.size === 2) { const [a, b] = [...ptrs.values()]; pinch = { d: Math.hypot(a.x - b.x, a.y - b.y), k: M.cam.k, mx: (a.x + b.x) / 2, my: (a.y + b.y) / 2, cx: M.cam.x, cy: M.cam.y }; drag = null; }
@@ -390,7 +390,7 @@
       if (go) { e.stopPropagation(); const [fid, nid] = go.dataset.mapgo.split("|"); const r = nodeRect(fid, nid); if (r) flyTo(fitRect({ x: r.x - NW, y: r.y - NH, w: NW * 3, h: NH * 3 }, 20, 1.1)); selectBox(fid, nid); return; }
       if (e.target.closest("#xpop")) return;
       const box = e.target.closest(".mn");
-      if (box && !e.target.closest(".lpill,.mn-open")) { const a = box.getAttribute("data-open"); const m = a && a.match(/^map:(.+)\/(.+)$/); if (m) selectBox(m[1], m[2]); }
+      if (box && !e.target.closest(".lpill,.mn-open,.mn-code")) { const a = box.getAttribute("data-open"); const m = a && a.match(/^map:(.+)\/(.+)$/); if (m) selectBox(m[1], m[2]); }
       else if (!box && !e.target.closest("button,a,.mel,.mconnl,#mappanel,#maptools,#mapmini,#mapcur,#maptour")) { clearSel(); window.atlasX?.hidePop(); }
     }, true);
     on(v, "mouseover", (e) => {
@@ -426,6 +426,6 @@
     const f = e.target.closest("[data-mapfocus]"); if (!f) return; e.preventDefault();
     const [fid, nid] = f.dataset.mapfocus.split("|");
     const go = () => { const r = nodeRect(fid, nid); if (r) { flyTo(fitRect({ x: r.x - NW, y: r.y - NH, w: NW * 3, h: NH * 3 }, 20, 1.1)); document.getElementById(`mn-${fid}-${nid}`)?.classList.add("hl"); setTimeout(() => document.getElementById(`mn-${fid}-${nid}`)?.classList.remove("hl"), 2500); } };
-    if (curView() === "map") go(); else { location.hash = "#/map/" + fid; setTimeout(go, 400); }
+    if (curView() === "map") go(); else { location.hash = withScope("#/map/" + fid); setTimeout(go, 400); }
   });
 })();

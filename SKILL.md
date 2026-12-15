@@ -43,23 +43,35 @@ Tell the repo's CLAUDE.md: register every new experiment with `serve.py --exp-op
 
 **5 · Prove it (other than you or the user).**
 - `make atlas-check` 0 errors 0 warnings (clutter budget included) · `make atlas-verify` 0 problems — plant one wrong status
-  and one missing ref once to see it fire · `tests/test_atlas.py` passes inside the repo's test suite.
+  and one missing ref once to see it fire · `dashboard/tests/test_atlas.py` passes inside the repo's test suite.
 - Browser (Playwright): every tab, 0 console errors; on Explore, 40 random open/close/lens actions with 0 arrows ending on
   hidden boxes and no open box over budget; phone viewport (390×844).
 - Independent verifier agent (§4) on ≥ 50 claims; fix what it finds.
 - Cold reader (§5) with `dashboard/reader_test.json` (6–10 questions, answers from raw sources). Fix cheap friction.
 
-**6 · Serve + hand over.** `tmux new -d -s <repo>-atlas 'while true; do make atlas; sleep 2; done'`; optional phone access
-over Tailscale (`sudo tailscale serve --bg --https=<port> http://127.0.0.1:<port>` — only if the user wants it). Add a short
+**6 · Serve + hand over.** `tmux new -d -s <repo>-atlas 'while true; do make atlas; sleep 2; done'`; it answers loopback
+names only (DNS-rebinding guard), so do not put a proxy in front of it. Add a short
 "Project Atlas" block to the repo's CLAUDE.md: `make atlas`, run `make atlas-inbox` at session start and answer comments
 (`serve.py --reply/--resolve`), keep data current, register experiments. Report what was built, the proof results, and
 what is open — briefly.
+
+## Optional layers (add when the repo needs them)
+- **Levels.** A big repo gets one atlas per folder: `serve.py --init-scope <folder> --title T [--areas a,b]` writes
+  `<folder>/.atlas/scope.json` + `.atlas/data/`; the level inherits its parent's items for its areas and the page gets a
+  level picker. `make atlas-scopes` lists them; `make atlas ATLAS_ROOT=~/repos` serves every repo's levels in one page.
+- **Docs.** `make atlas-docs` registers the repo's markdown in `data/docs.json`; add Notion / Google links by hand (or with
+  `NOTION_TOKEN` / `GOOGLE_OAUTH_TOKEN` set, their text is cached, git-ignored, for reading inline). Docs open in the
+  drawer next to the item, with back/forward history; boxes and items get a `</>` link to their code.
+- **Cloud.** A `cloud` block in `atlas.config.json` (profile, regions, group tags, count-only types; SCHEMA.md) and
+  `make atlas-cloud` give a Cloud tab (graph, explore, cost dashboard) from a read-only snapshot. Use a read-only role;
+  the snapshot is git-ignored and never enters the main data bundle.
 
 ## Updating an existing atlas (every later session)
 `make atlas-inbox` → answer/resolve threads → apply the changes to the JSON → `make atlas-check` + `make atlas-verify`.
 New code from the skill template: `new_atlas.py <repo> --title … --force` refreshes code, keeps data/config/comments.
 
 ## Files
-`template/dashboard/` renderer (app.js, map.js, explore.js, experiments.js, style.css, index.html), server + projections
-(serve.py, tree.py, lineage.py), vendor/ (cytoscape, dagre, elkjs), SCHEMA.md, empty valid data/. `template/tests/test_atlas.py`.
+`template/dashboard/` renderer (app.js, map.js, explore.js, flow.js, experiments.js, work.js, docs.js, cloud.js, style.css, index.html), server + projections
+(serve.py, scopes.py, tree.py, lineage.py, flow.py: the flowchart inside a Python function, call arrows between a file's functions, its plain-English notes (FLOW_NOTES.md: a writer pass, then a separate checker pass) and a PR's changes), importers/, vendor/ (cytoscape, dagre, elkjs), SCHEMA.md, empty valid data/,
+`template/dashboard/tests/test_atlas.py`.
 `references/method.md` (why), `references/agent-briefs.md` (agent prompts), `PROMPT.md` (portable prompt, no skill needed).

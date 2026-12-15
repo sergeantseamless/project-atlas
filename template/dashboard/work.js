@@ -66,7 +66,7 @@
       const comp = `https://github.com/${esc(S.cfg.github_repo || "")}/compare/${esc((S.data.branches.base || "main").split("/").pop())}...${encodeURIComponent(o.name)}`;
       const shared = (S.data.branches.overlaps || []).filter((x) => x.branches.includes(o.name));
       return `<div class="card"><b>${o.ahead}</b> commits ahead, <b>${o.behind}</b> behind ${esc(S.data.branches.base)} · last commit ${esc(o.last_commit)} (${o.age_days} d) by ${esc(o.author)}
-        <br>${prHtml(o.pr)} ${S.cfg.github_repo ? ` · <a href="${comp}" target="_blank">diff on GitHub</a>` : ""}
+        <br>${prHtml(o.pr)} ${S.cfg.github_repo ? ` · <a href="${comp}" target="_blank">diff on GitHub</a>` : ""} · <a href="${withScope("#/explore?pr=" + encodeURIComponent(o.name).replace(/!/g, "%21"))}">review it on the canvas ⑂</a>
         <br>${o.files_changed} files, <span style="color:#3fb950">+${o.insertions}</span> <span style="color:#f85149">-${o.deletions}</span> · areas: ${o.areas.map((a) => `<a href="#/mindmap/${esc(a)}">${esc(areaTitle(a))}</a> (${o.area_files?.[a] || 0})`).join(", ")}</div>
         ${shared.length ? `<div class="section"><h4>⚠ Files another live branch also changes (${shared.length})</h4>${shared.slice(0, 12).map((x) => `<div class="small"><code>${esc(x.file)}</code> — ${x.branches.filter((n) => n !== o.name).map((n) => `<a href="#" ${open("branch:" + n)}>${esc(n)}</a>`).join(", ")}</div>`).join("")}</div>` : ""}
         <div class="section"><h4>Commits not on ${esc(S.data.branches.base)}</h4>${(o.commits || []).map((c) => `<div class="small"><code>${esc(c.sha)}</code> ${esc(c.date)} ${esc(c.subject)}</div>`).join("") || '<span class="muted">none</span>'}</div>
@@ -184,6 +184,7 @@
   VIEWS_FN.mindmap = (param) => {
     if (param && cfgAreas()[param] || S.ent["story:" + param]) W.area = param;
     const areas = areaList(), work = Object.fromEntries(areas.map((a) => [a, areaWork(a)]));
+    if (!areas.length) { $("#main").innerHTML = head("Work map", "No areas at this level: add <code>areas</code> to the config (atlas.config.json, or <code>config</code> in .atlas/scope.json)."); return; }
     if (!W.area || !work[W.area]) W.area = areas.slice().sort((x, y) => work[y].inflight.length - work[x].inflight.length)[0];
     const people = [...new Set([...tickets().map((t) => t.assignee), ...branches().filter((b) => b.state !== "stale").map((b) => b.author)].filter(Boolean))].sort();
     const tot = (k) => areas.reduce((n, a) => n + work[a][k].length, 0);
@@ -195,7 +196,7 @@
         <div class="wm-col wm-root"><div class="wm-card root" id="wm-root"><b>${esc(S.cfg.title || "Project")}</b><div class="small muted">${md(S.data.meta?.headline || "")}</div>
           <div class="wm-chips">${BR.map(([k, l, c]) => `<span style="border-color:${c}">${l} <b>${tot(k)}</b></span>`).join("")}</div></div></div>
         <div class="wm-col wm-areas">${areas.map((a) => { const w = work[a]; return `<div class="wm-card area ${a === W.area ? "on" : ""} ${w.hot ? "hot" : ""}" data-area="${esc(a)}" id="wm-a-${esc(a)}">
-          <div class="wm-at">${esc(areaTitle(a))}${w.hot ? ` <span class="pill p-P0" title="P0/P1 loose ends, urgent or blocked tickets">${w.hot}</span>` : ""}</div>
+          <div class="wm-at">${(cfgAreas()[a]?.paths || [])[0] ? `<span class="wm-code" data-codepath="${esc(cfgAreas()[a].paths[0])}" title="Code: ${esc(cfgAreas()[a].paths[0])}">&lt;/&gt;</span>` : ""}${esc(areaTitle(a))}${w.hot ? ` <span class="pill p-P0" title="P0/P1 loose ends, urgent or blocked tickets">${w.hot}</span>` : ""}</div>
           <div class="wm-mini">${BR.map(([k, , c]) => `<i style="--c:${c}" title="${k}">${w[k].length}</i>`).join("")}</div></div>`; }).join("")}</div>
         <div class="wm-col wm-branches" id="wm-br"></div></div>`;
     const drawArea = () => {
@@ -206,7 +207,7 @@
       $("#wm-br").innerHTML = `<div class="wm-head"><a href="#/stories/${esc(W.area)}">${esc(areaTitle(W.area))} — story →</a></div>` + BR.map(([k, l, c]) => {
         const list = w[k], cap = k === "blocked" ? 8 : 7;
         return `<div class="wm-card br" id="wm-b-${k}" style="--c:${c}"><div class="wm-bt">${l} <span class="muted">${list.length}</span></div>
-          ${list.slice(0, cap).map(([anchor, t, sub, tone, href]) => `<div class="wm-leaf ${tone || ""}" ${anchor && S.ent[anchor] ? open(anchor) : ""}>${href ? `<a href="${esc(href)}" ${href.startsWith("http") ? 'target="_blank"' : ""}>${esc(t)}</a>` : esc(t)}${sub ? `<div class="muted small">${esc(sub)}</div>` : ""}</div>`).join("") || '<div class="muted small">nothing</div>'}
+          ${list.slice(0, cap).map(([anchor, t, sub, tone, href]) => `<div class="wm-leaf ${tone || ""}" ${anchor && S.ent[anchor] ? open(anchor) : ""}>${anchor ? codeBtn(anchor, "wm-code") : ""}${href ? `<a href="${esc(href)}" ${href.startsWith("http") ? 'target="_blank"' : ""}>${esc(t)}</a>` : esc(t)}${sub ? `<div class="muted small">${esc(sub)}</div>` : ""}</div>`).join("") || '<div class="muted small">nothing</div>'}
           ${list.length > cap ? `<div class="small"><a href="${k === "blocked" ? "#/loose" : k === "inflight" ? "#/branches" : "#/tickets"}">${list.length - cap} more →</a></div>` : ""}</div>`; }).join("");
       document.querySelectorAll(".wm-card.area").forEach((el) => el.classList.toggle("on", el.dataset.area === W.area));
       requestAnimationFrame(lines);
@@ -220,7 +221,7 @@
       if (sel) BR.forEach(([k, , c]) => { const b = $("#wm-b-" + k); if (b) p += curve(pt(sel, "r"), pt(b, "l"), c, 2); });
       svg.setAttribute("width", box.width); svg.setAttribute("height", $("#wm").scrollHeight); svg.innerHTML = p;
     };
-    $("#wm").addEventListener("click", (e) => { const c = e.target.closest(".wm-card.area"); if (c) { W.area = c.dataset.area; history.replaceState(null, "", "#/mindmap/" + W.area); drawArea(); } });
+    $("#wm").addEventListener("click", (e) => { const c = e.target.closest(".wm-card.area"); if (c) { W.area = c.dataset.area; setHash("#/mindmap/" + W.area); drawArea(); } });
     $("#w-who").onchange = (e) => { W.person = e.target.value; localStorage.setItem("atlas.w.person", W.person); VIEWS_FN.mindmap(W.area); };
     $("#w-days").onclick = (e) => { const b = e.target.closest("button"); if (!b) return; W.days = +b.dataset.v; localStorage.setItem("atlas.w.days", W.days); VIEWS_FN.mindmap(W.area); };
     window.onresize = () => requestAnimationFrame(lines);

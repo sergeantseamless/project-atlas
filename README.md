@@ -21,8 +21,8 @@ No Claude Code skill support? `PROMPT.md` has a self-contained prompt.
 | Path | What |
 |---|---|
 | `SKILL.md` | the workflow Claude follows: orient → scaffold → study raw sources → map → experiments → prove → serve |
-| `scripts/new_atlas.py` | scaffolds `dashboard/`, `tests/test_atlas.py` and `make atlas*` targets into a repo |
-| `template/dashboard/` | the renderer (Overview, Map, Explore, Pipeline, Mind map, Stories, Models, Data, Performance, Experiments, Decisions, Loose ends, Comments), `serve.py` (data + comments API, `--check`, `--verify`, `--exp-open/--exp-close`), `tree.py` (Explore projection), `lineage.py` (experiment tree + open loops), `SCHEMA.md`, empty valid data |
+| `scripts/new_atlas.py` | scaffolds `dashboard/` (tests in `dashboard/tests/`), `make atlas*` targets and `.gitignore` lines for the local caches into a repo |
+| `template/dashboard/` | the renderer (Overview, Work map, Branches, Tickets, Docs, Cloud, Map, Explore, Pipeline, Mind map, Stories, Models, Data, Performance, Experiments, Decisions, Loose ends, Comments), `serve.py` (data + comments API, `--check`, `--verify`, `--exp-open/--exp-close`, `--init-scope`), `scopes.py` (levels: one atlas per folder, inheriting its parent), `tree.py` (Explore projection), `flow.py` (flowcharts inside Python functions with call arrows between a file's functions, plain-English notes in `data/flow_notes/` written and checked as `FLOW_NOTES.md` says, PRs reviewed on the whole canvas), `lineage.py` (experiment tree + open loops), `importers/` (branches, Linear, docs, read-only cloud snapshot), `SCHEMA.md`, empty valid data |
 | `references/method.md` | why each ingredient exists (model once, clutter budget, lenses, plans as revisions, lineage, anti-rot, cold-reader test) and lessons learned |
 | `references/agent-briefs.md` | prompts for the parallel study agents, map-frame authors, lineage extraction, an independent verifier and a cold reader |
 

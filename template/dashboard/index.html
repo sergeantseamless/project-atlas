@@ -10,6 +10,7 @@
 <body>
   <header id="topbar">
     <a class="brand" href="#/overview"><span class="logo">◈</span> <b>Atlas</b></a>
+    <div id="scope-picker" class="hidden"></div>
     <span id="stamp" class="muted"></span>
     <div class="spacer"></div>
     <div class="search-wrap">
@@ -22,8 +23,11 @@
   <main id="main"><div class="loading">Loading atlas…</div></main>
   <aside id="drawer" class="hidden">
     <div class="drawer-head">
-      <button id="drawer-close" class="btn ghost" title="Close (Esc)">✕</button>
+      <button id="drawer-back" class="btn ghost" title="Back (Alt+←)" disabled>←</button>
+      <button id="drawer-fwd" class="btn ghost" title="Forward (Alt+→)" disabled>→</button>
+      <span class="spacer"></span>
       <button id="drawer-link" class="btn ghost" title="Copy link to this item">🔗</button>
+      <button id="drawer-close" class="btn ghost" title="Close (Esc)">✕</button>
     </div>
     <div id="drawer-body"></div>
   </aside>
@@ -38,6 +42,6 @@
   <script src="vendor/cytoscape.min.js"></script>
   <script src="vendor/dagre.min.js"></script>
   <script src="vendor/cytoscape-dagre.js"></script>
-  <script>document.write('<script src="app.js?v=' + Date.now() + '"><\/script><script src="map.js?v=' + Date.now() + '"><\/script><script src="explore.js?v=' + Date.now() + '"><\/script><script src="experiments.js?v=' + Date.now() + '"><\/script><script src="work.js?v=' + Date.now() + '"><\/script>')</script>
+  <script>document.write('<script src="app.js?v=' + Date.now() + '"><\/script><script src="map.js?v=' + Date.now() + '"><\/script><script src="explore.js?v=' + Date.now() + '"><\/script><script src="experiments.js?v=' + Date.now() + '"><\/script><script src="work.js?v=' + Date.now() + '"><\/script><script src="docs.js?v=' + Date.now() + '"><\/script><script src="cloud.js?v=' + Date.now() + '"><\/script><script src="flow.js?v=' + Date.now() + '"><\/script>')</script>
 </body>
 </html>

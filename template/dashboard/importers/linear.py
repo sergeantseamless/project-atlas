@@ -10,6 +10,7 @@ commit it). Which tickets: the teams in atlas.config.json `linear.teams`, update
 A Claude session can write the same file through the Linear connector instead (same format, `"source": "linear-mcp"`):
 see SCHEMA.md "linear.json".
 """
+
 from __future__ import annotations
 
 import json
@@ -40,12 +41,19 @@ def person(u):
     name = u.get("name") or u.get("displayName") or ""
     if "@" in name:
         name = u.get("displayName") or name.split("@")[0]
-    return name.split("@")[0].replace(".", " ").title() if "@" in name or name.islower() else name
+    return (
+        name.split("@")[0].replace(".", " ").title()
+        if "@" in name or name.islower()
+        else name
+    )
 
 
 def call(key: str, variables: dict) -> dict:
-    req = urllib.request.Request(API, data=json.dumps({"query": QUERY, "variables": variables}).encode(),
-                                 headers={"Content-Type": "application/json", "Authorization": key})
+    req = urllib.request.Request(
+        API,
+        data=json.dumps({"query": QUERY, "variables": variables}).encode(),
+        headers={"Content-Type": "application/json", "Authorization": key},
+    )
     with urllib.request.urlopen(req, timeout=60) as r:
         body = json.loads(r.read())
     if body.get("errors"):
@@ -60,30 +68,65 @@ def day(ts: str | None) -> str | None:
 def main() -> int:
     key = os.environ.get("LINEAR_API_KEY")
     if not key:
-        print("set LINEAR_API_KEY (Linear > Settings > API > personal key); it is read from the environment only")
+        print(
+            "set LINEAR_API_KEY (Linear > Settings > API > personal key); it is read from the environment only"
+        )
         return 1
     cfg = CONFIG.get("linear") or {}
     teams = cfg.get("teams") or []
     since = (date.today() - timedelta(days=int(cfg.get("days", 60)))).isoformat()
-    flt: dict = {"or": [{"updatedAt": {"gt": since}}, {"state": {"type": {"in": ["started", "unstarted"]}}}]}
+    flt: dict = {
+        "or": [
+            {"updatedAt": {"gt": since}},
+            {"state": {"type": {"in": ["started", "unstarted"]}}},
+        ]
+    }
     if teams:
         flt["team"] = {"key": {"in": teams}}
     items, after = [], None
     while True:
         page = call(key, {"after": after, "filter": flt})
         for n in page["nodes"]:
-            items.append({"id": n["identifier"], "title": n["title"], "state": n["state"]["name"], "state_type": n["state"]["type"],
-                          "assignee": person(n.get("assignee")), "project": (n.get("project") or {}).get("name"),
-                          "priority": n.get("priority") or 0, "labels": [x["name"] for x in (n.get("labels") or {}).get("nodes", [])],
-                          "created": day(n["createdAt"]), "updated": day(n["updatedAt"]), "started": day(n.get("startedAt")),
-                          "completed": day(n.get("completedAt")), "cycle": (n.get("cycle") or {}).get("number"),
-                          "parent": (n.get("parent") or {}).get("identifier"), "branch": n.get("branchName"), "url": n["url"]})
+            items.append(
+                {
+                    "id": n["identifier"],
+                    "title": n["title"],
+                    "state": n["state"]["name"],
+                    "state_type": n["state"]["type"],
+                    "assignee": person(n.get("assignee")),
+                    "project": (n.get("project") or {}).get("name"),
+                    "priority": n.get("priority") or 0,
+                    "labels": [
+                        x["name"] for x in (n.get("labels") or {}).get("nodes", [])
+                    ],
+                    "created": day(n["createdAt"]),
+                    "updated": day(n["updatedAt"]),
+                    "started": day(n.get("startedAt")),
+                    "completed": day(n.get("completedAt")),
+                    "cycle": (n.get("cycle") or {}).get("number"),
+                    "parent": (n.get("parent") or {}).get("identifier"),
+                    "branch": n.get("branchName"),
+                    "url": n["url"],
+                }
+            )
         if not page["pageInfo"]["hasNextPage"]:
             break
         after = page["pageInfo"]["endCursor"]
     items.sort(key=lambda i: i["updated"] or "", reverse=True)
-    OUT.write_text(json.dumps({"updated": date.today().isoformat(), "source": "linear-api", "workspace": cfg.get("workspace"),
-                               "teams": teams, "items": items}, indent=1, ensure_ascii=False) + "\n")
+    OUT.write_text(
+        json.dumps(
+            {
+                "updated": date.today().isoformat(),
+                "source": "linear-api",
+                "workspace": cfg.get("workspace"),
+                "teams": teams,
+                "items": items,
+            },
+            indent=1,
+            ensure_ascii=False,
+        )
+        + "\n"
+    )
     print(f"{len(items)} tickets -> {OUT.relative_to(HERE.parent)}")
     return 0
 

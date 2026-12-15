@@ -2,14 +2,29 @@
 "use strict";
 
 // repo specifics (title, data root, sibling repo prefixes, map bands) come from dashboard/atlas.config.json via /api/config
-const S = { data: null, cfg: { title: "Project Atlas", siblings: [], map: {} }, ent: {}, rel: {}, threads: [], byAnchor: {}, cy: null, author: localStorage.getItem("atlas.author") || "", drawer: null };
+const S = { data: null, cfg: { title: "Project Atlas", siblings: [], map: {} }, ent: {}, rel: {}, threads: [], byAnchor: {}, cy: null, author: localStorage.getItem("atlas.author") || "", drawer: null,
+  scope: "", scopes: [], dstate: null, drawerStack: [], drawerFwd: [] };
 const sibRe = () => new RegExp(`^(${(S.cfg.siblings || []).map((p) => p.replace(/[^\w-]/g, "")).join("|") || "\\b\\B"}):`);
 try { if (window.cytoscapeDagre) cytoscape.use(window.cytoscapeDagre); } catch (e) { /* already registered */ }
+
+// Levels ("scopes"): every same-origin request carries ?scope=<id> for the current level, so the views
+// (explore.js /api/tree, experiments.js /api/experiments, file links) need no scope code of their own.
+const _fetch = window.fetch.bind(window);
+window.fetch = (u, o) => _fetch(typeof u === "string" && S.scope && u.startsWith("/") && !u.startsWith("/api/scopes")
+  ? u + (u.includes("?") ? "&" : "?") + "scope=" + encodeURIComponent(S.scope) : u, o);
+// URL hash: #/<view>[/<param>][?scope=<id>][!<anchor>]. The scope is sticky: a link without ?scope= keeps the current level.
+const hashParts = (h = location.hash) => { const [a, ...rest] = h.replace(/^#\/?/, "").split("!"); const [p, q = ""] = a.split("?"); return { path: p, query: q, anchor: rest.join("!") }; };
+const hashScope = (h) => { const m = hashParts(h).query.match(/(?:^|&)scope=([^&]*)/); if (!m) return null; try { return decodeURIComponent(m[1]); } catch { return null; } };
+const withScope = (h, sid = S.scope) => { // other query params (view filters, e.g. #/cloud/explore?type=…) are kept after the scope
+  const { path, query, anchor } = hashParts(h), q = [...(sid ? ["scope=" + encodeURIComponent(sid)] : []), ...query.split("&").filter((x) => x && !/^scope=/.test(x))];
+  return "#/" + path + (q.length ? "?" + q.join("&") : "") + (anchor ? "!" + anchor : "");
+};
+const setHash = (h) => history.replaceState({ ...(history.state || {}), scope: S.scope }, "", withScope(h)); // keeps the level in the URL and the history entry
 
 const VIEWS = [
   ["overview", "◉", "Overview"], ["mindmap", "✺", "Work map"], ["branches", "⑂", "Branches"], ["tickets", "▶", "Tickets"], ["pipeline", "⇢", "Pipeline & modes"],
   ["stories", "☍", "Stories"], ["models", "▣", "Models"], ["data", "⛁", "Data & labels"],
-  ["performance", "📈", "Performance"], ["experiments", "⚗", "Experiments"], ["decisions", "⚖", "Decisions"],
+  ["performance", "📈", "Performance"], ["experiments", "⚗", "Experiments"], ["decisions", "⚖", "Decisions"], ["docs", "📚", "Docs"], ["cloud", "☁", "Cloud"],
   ["loose", "⚑", "Loose ends"], ["comments", "💬", "Comments"],
 ];
 const STATUS_COLOR = { deployed: "#3fb950", active: "#58a6ff", held: "#d29922", rollback: "#a371f7", retired: "#6e7681",
@@ -32,6 +47,9 @@ const dataRoot = () => ((S.data?.meta?.locations || []).find((l) => /data.?root/
 const open = (anchor) => `data-open="${esc(anchor)}"`;
 const cnt = (anchor) => { const n = (S.byAnchor[anchor] || []).filter((t) => t.status === "open").length; return n ? `<span class="cbadge" ${open(anchor)} title="open comments">💬${n}</span>` : ""; };
 const asList = (v) => (v == null ? [] : Array.isArray(v) ? v : [v]);
+// items a level inherits from a level above carry _from + _from_title (the root's id is "", so test the type, not truthiness).
+// Test _from_title: map arrows and Explore links use _from for their source node.
+const fromPill = (o) => (typeof o?._from_title === "string" ?`<span class="from" title="inherited from the level above">from ${esc(o._from_title || o._from || "top level")}</span>` : "");
 
 // refs: {label, href} | "string"
 function refHtml(r) {
@@ -49,32 +67,63 @@ function linkify(v) { // inline path/commit-ish strings → clickable
   if (/^(commit:|data:)/.test(s) || sibRe().test(s) || /^[\w.-]+\/[\w./-]+\.(md|json|py|yaml|yml|txt|sh)$/.test(s) || /^Makefile$/.test(s)) return `<a href="#" data-ref="${esc(s)}"><code>${esc(s)}</code></a>`;
   return md(s);
 }
-async function openRef(href) {
+async function openRef(href) { // files, commits and sibling-repo files open inside the drawer (its back/forward stack)
   href = String(href).trim();
   if (/^data:/.test(href) || href.startsWith("/")) {
     const abs = href.startsWith("/") ? href : dataRoot() + "/" + href.slice(5).replace(/^\/+/, "");
     try { await navigator.clipboard.writeText(abs); toast("Path copied: " + abs); } catch { toast(abs); }
     return;
   }
-  let url, title = href;
-  const sha = href.match(/^(?:[\w-]+:)?commit:([0-9a-f]{6,40})/);
-  const sib = href.match(sibRe());
-  if (sha) url = "/api/commit/" + sha[1];
-  else if (sib) url = `/${sib[1]}/` + href.slice(sib[0].length).replace(/^\/+/, "").replace(/[#:].*$/, "");
-  else url = "/repo/" + href.replace(/^\.?\//, "").replace(/[#].*$/, "").replace(/:\d+(-\d+)?$/, "");
-  const r = await fetch(url);
-  const text = await r.text();
-  $("#viewer-title").textContent = title;
-  $("#viewer-body").innerHTML = r.ok && /\.md$/.test(url) ? `<div class="md">${mdToHtml(text)}</div>` : `<pre>${esc(text)}</pre>`;
-  $("#viewer").classList.remove("hidden");
+  drawerShow({ kind: "file", href });
 }
+
+// ---------------------------------------------------------------------------------- code links
+// "path", "path:12", "path:12-30", "path#L12" → {path, line}
+function parseCode(s) {
+  const m = String(s).trim().match(/^(.*?)(?::(\d+)(?:-\d+)?|#L(\d+)(?:-L?\d+)?)?$/);
+  return { path: m[1].replace(/^\.?\//, "").replace(/#.*$/, ""), line: +(m[2] || m[3]) || null };
+}
+// a plain repo path: no scheme / commit: / data: / sibling prefix, no spaces, looks like a file or folder
+const isRepoPath = (h) => typeof h === "string" && !!h && !/^[a-z][\w-]*:(?!\d)/i.test(h) && !h.startsWith("/") && !/\s/.test(h) && /[/.]/.test(h);
+const ghUrl = (path, line) => !S.cfg.github_repo || !path ? "" : `https://github.com/${S.cfg.github_repo}/${/\/$/.test(path) ? "tree" : "blob"}/${String(S.cfg.github_ref || "main").replace(/^origin\//, "")}/${path.replace(/\/$/, "")}${line ? "#L" + line : ""}`;
+function areaOfEnt(e) { // area-level boxes fall back to the area's first configured path
+  const m = e.anchor.match(/^map:([^/]+)\/(.+)$/);
+  if (m && (S.data?.map?.frames || []).find((f) => f.id === m[1])?.level === 0) return m[2];
+  if (e.type === "map frame") return e.obj?.area;
+  if (e.type === "story") return e.obj?.id;
+  return null;
+}
+// the code behind an item: own repo refs → `code` → own path/card → the bound item's (refs, code, path, card) → the area's first path
+function codeLinks(anchor) {
+  const e = S.ent[anchor]; if (!e) return [];
+  const out = [], seen = new Set();
+  const add = (s) => { if (!isRepoPath(s)) return; const c = parseCode(s), k = c.path + ":" + (c.line || ""); if (c.path && !seen.has(k)) { seen.add(k); out.push(c); } };
+  const own = (o) => {
+    asList(o.refs).forEach((r) => add(typeof r === "string" ? r : r?.href || r?.path || ""));
+    if (!out.length) asList(o.code).forEach(add);
+    if (!out.length) [o.path, o.card].forEach(add);
+  };
+  const o = e.obj || {};
+  own(o);
+  if (!out.length && o.bind && S.ent[o.bind]) own(S.ent[o.bind].obj || {});
+  if (!out.length) { const a = areaOfEnt(e); add((S.cfg.areas?.[a]?.paths || [])[0]); }
+  return out;
+}
+const openCode = (path, line) => drawerShow({ kind: "file", href: path, line: line || null });
+const codeBtn = (anchor, cls) => { const c = codeLinks(anchor)[0]; return c ? `<span class="${cls}" data-code="${esc(anchor)}" title="Code: ${esc(c.path)}${c.line ? ":" + c.line : ""}">&lt;/&gt;</span>` : ""; };
+// ƒ: what happens inside the Python or Java function behind a box, read from the code: in the drawer (flow.js), or as a flowchart
+// that opens in place in Explore (explore.js loadInside). An item's `fn` names the function; else its code line does.
+const hasPy = (anchor) => !String(anchor).startsWith("flow:") && /\.(py|java)$/.test(codeLinks(anchor)[0]?.path || "");
+const flowAttrs = (anchor) => { const c = codeLinks(anchor)[0], fn = S.ent[anchor]?.obj?.fn;
+  return `data-flow="${esc(c.path)}"${fn ? ` data-fn="${esc(fn)}"` : c.line ? ` data-line="${+c.line}"` : ""}`; };
+const fnBtn = (anchor, cls) => hasPy(anchor) ? `<span class="${cls}" ${flowAttrs(anchor)} title="What happens inside: its checks, loops and exits, read from the code">ƒ</span>` : "";
 function mdToHtml(src) { // small markdown: headings, fences, tables, lists, quotes, inline
   const lines = src.split("\n"); let out = "", i = 0;
   const inl = (s) => esc(s).replace(/`([^`]+)`/g, "<code>$1</code>").replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>")
-    .replace(/\[([^\]]+)\]\(([^)]+)\)/g, (m, t, u) => /^https?:/.test(u) ? `<a href="${u}" target="_blank">${t}</a>` : `<a href="#" data-ref="${u}">${t}</a>`);
+    .replace(/\[([^\]]+)\]\(([^)]+)\)/g, (m, t, u) => /^https?:/.test(u) ? `<a href="${u}" target="_blank" rel="noopener noreferrer">${t}</a>` : `<a href="#" data-ref="${u}">${t}</a>`);
   while (i < lines.length) {
     const l = lines[i];
-    if (/^```/.test(l)) { let b = []; i++; while (i < lines.length && !/^```/.test(lines[i])) b.push(lines[i++]); i++; out += `<pre>${esc(b.join("\n"))}</pre>`; continue; }
+    if (/^```/.test(l)) { const k = l.slice(3).trim().split(/\s/)[0].toLowerCase(), lang = Object.hasOwn(LANG_OF, k) ? LANG_OF[k] : null; let b = []; i++; while (i < lines.length && !/^```/.test(lines[i])) b.push(lines[i++]); i++; out += `<pre>${hlLines(b.join("\n"), lang).join("\n")}</pre>`; continue; }
     const h = l.match(/^(#{1,6})\s+(.*)/); if (h) { out += `<h${Math.min(h[1].length + 1, 4)}>${inl(h[2])}</h${Math.min(h[1].length + 1, 4)}>`; i++; continue; }
     if (/^\s*\|/.test(l) && i + 1 < lines.length && /^\s*\|?\s*:?-{2,}/.test(lines[i + 1])) {
       const row = (x) => x.trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
@@ -175,12 +224,14 @@ function composerHtml(anchor, title) {
   return `<div class="composer" data-composer="${esc(anchor)}"><textarea placeholder="Comment to Claude about “${esc(title)}”… (Ctrl+Enter to send)"></textarea>
     <div class="row"><span class="muted small">as</span><input class="author" value="${esc(S.author)}" style="width:110px"><span class="spacer"></span>
     <button class="btn primary" data-post="${esc(anchor)}" data-title="${esc(title)}">Comment</button></div>
-    <div class="muted small" style="margin-top:4px">Saved to <code>dashboard/comments.jsonl</code> — Claude reads open threads at the start of each session.</div></div>`;
+    <div class="muted small" style="margin-top:4px">${commentsPath() ? `Saved to <code>${esc(commentsPath())}</code> — Claude reads open threads at the start of each session.` : "This level has no comment store (no atlas files of its own)."}</div></div>`;
 }
+// each level keeps its own comments file; null = this level has none (a synthesized top level)
+const commentsPath = () => (S.data?._scope ? S.data._scope.comments || null : "dashboard/comments.jsonl");
 async function postComment(anchor, text, parent, title) {
   if (!text.trim()) return;
   const r = await fetch("/api/comments", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ anchor, text, parent, author: S.author, title }) });
-  if (!r.ok) { toast("Could not save comment (is serve.py running?)"); return; }
+  if (!r.ok) { let m = ""; try { m = (await r.json()).error || ""; } catch { /* not json */ } toast("Could not save comment" + (m ? ": " + m : " (is serve.py running?)")); return; }
   await loadComments(); toast("Comment saved"); refreshDrawer(); if (curView() === "comments") render();
 }
 async function setStatus(id, status) {
@@ -214,12 +265,150 @@ function valHtml(v, k) {
 }
 function openDrawer(anchor, push = true) {
   if (!S.ent[anchor]) { toast("Unknown item " + anchor); return; }
-  S.drawer = anchor; refreshDrawer();
-  document.body.classList.add("drawer-open"); $("#drawer").classList.remove("hidden");
-  if (push) history.replaceState(null, "", location.hash.split("!")[0] + "!" + anchor);
+  drawerShow({ kind: "item", id: anchor }, push);
 }
-function closeDrawer() { S.drawer = null; $("#drawer").classList.add("hidden"); document.body.classList.remove("drawer-open"); history.replaceState(null, "", location.hash.split("!")[0]); }
+const safeDecode = (s) => { try { return decodeURIComponent(s); } catch { return s; } };
+function openAnchor(a) { // a shared `!doc:<id>` link opens the inline reader; anything else the details drawer
+  if (a.startsWith("doc:")) drawerShow({ kind: "doc", id: a.slice(4) }, false); else openDrawer(a, false);
+}
+function closeDrawer() {
+  S.drawer = null; S.dstate = null; S.drawerStack = []; S.drawerFwd = [];
+  $("#drawer").classList.add("hidden"); document.body.classList.remove("drawer-open"); setHash(location.hash.split("!")[0]);
+}
+
+// The drawer keeps a history: every item, file, folder and doc shown in it is a state {kind, id|href|path, line};
+// showing a new one while it is open pushes the current one (with its scroll position). ← / → (Alt+←/→) walk it.
+const dkey = (s) => (s ? `${s.kind}:${s.id ?? s.href ?? s.path}:${s.fn || ""}:${s.line || ""}:${s.raw == null ? "" : s.raw ? "raw" : "md"}` : "");
+const dlabel = (s) => !s ? "" : s.kind === "item" ? S.ent[s.id]?.title || s.id : s.kind === "doc" ? S.ent["doc:" + s.id]?.title || s.id : s.kind === "cloud" ? s.title || s.id : s.kind === "flow" ? window.atlasFlow?.label(s) || s.path : String(s.href || s.path).split("/").filter(Boolean).pop();
+function drawerShow(state, push = true) {
+  const dr = $("#drawer");
+  if (!dr.classList.contains("hidden") && S.dstate && dkey(S.dstate) !== dkey(state)) { S.drawerStack.push({ ...S.dstate, scrollTop: dr.scrollTop }); S.drawerFwd = []; }
+  showState(state, push, null);
+}
+function drawerStep(dir) { // -1 back, +1 forward
+  const from = dir < 0 ? S.drawerStack : S.drawerFwd, to = dir < 0 ? S.drawerFwd : S.drawerStack;
+  if (!from.length) return;
+  to.push({ ...S.dstate, scrollTop: $("#drawer").scrollTop });
+  const s = from.pop(); showState(s, true, s.scrollTop || 0);
+}
+async function showState(state, push, scrollTop) {
+  const dr = $("#drawer"), body = $("#drawer-body");
+  S.dstate = state; S.drawer = state.kind === "item" ? state.id : null;
+  dr.classList.remove("hidden"); document.body.classList.add("drawer-open");
+  const nb = (id, list, word) => { const b = $(id); b.disabled = !list.length; b.title = list.length ? `${word}: ${dlabel(list[list.length - 1])} (Alt+${word === "Back" ? "←" : "→"})` : word; };
+  nb("#drawer-back", S.drawerStack, "Back"); nb("#drawer-fwd", S.drawerFwd, "Forward");
+  if (state.kind === "item") { S.flowScrolled = scrollTop == null ? null : state.id; refreshDrawer(); if (push) setHash(location.hash.split("!")[0] + "!" + state.id); }
+  else {
+    if (state.kind === "doc" && push && S.ent["doc:" + state.id]) setHash(location.hash.split("!")[0] + "!doc:" + state.id);
+    body.innerHTML = '<div class="muted" style="padding:24px 0">Loading…</div>';
+    const fn = { file: fileHtml, dir: dirHtml, doc: (s) => (window.atlasDocs ? window.atlasDocs.html(s) : ""), cloud: (s) => (window.atlasCloud ? window.atlasCloud.html(s) : ""), flow: (s) => (window.atlasFlow ? window.atlasFlow.html(s) : "") }[state.kind];
+    let html; try { html = fn ? await fn(state) : ""; } catch (e) { html = `<p class="muted">Could not load: ${esc(e.message || e)}</p>`; }
+    if (S.dstate !== state) return; // the user moved on while this loaded
+    body.innerHTML = html;
+  }
+  const ln = scrollTop == null && state.line && body.querySelector("#L" + state.line);
+  if (ln) { ln.classList.add("hl"); dr.scrollTop += ln.getBoundingClientRect().top - dr.getBoundingClientRect().top - dr.clientHeight / 3; }
+  else dr.scrollTop = scrollTop || 0;
+}
+const viewHead = (kind, title, links) => `<div class="dv-head"><div class="muted small">${esc(kind)}</div><h2 class="dv-t">${esc(title)}</h2>
+  <div class="dv-links">${links}<a href="#" data-expand="1" title="full screen">⤢ Expand</a></div></div>`;
+// ---- syntax colours: one small regex tokenizer per language, chosen by the file's extension (else a #! line, else a
+// quick look at the text). Tokens: c comment, s string, k keyword, b builtin/constant, n number, f defined name,
+// d decorator/variable, y key. A token over several lines is wrapped line by line, so each line is valid HTML on its own.
+const R = String.raw, words = (s) => new Set(s.split(" "));
+// Token patterns must not capture (only (?: and lookarounds): hlLines tells tokens apart by group number.
+// An unterminated block comment or string runs to the end of the text (EOT), as in an editor, so it is scanned once.
+const EOT = R`$(?![\s\S])`, DQ = R`"(?:\\.|[^"\\\n])*"`, SQ = R`'(?:\\.|[^'\\\n])*'`, SLASH_CMT = R`//[^\n]*|/\*[\s\S]*?(?:\*/|${EOT})`;
+const NUM = R`\b(?:0[xob][\da-fA-F_]+|\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?)[jJlLfFdDn]?\b`;
+const LANGS = {
+  python: { tok: [["c", R`#[^\n]*`], ["s", R`(?:\b[rRbBuUfF]{1,2})?(?:"""[\s\S]*?(?:"""|${EOT})|'''[\s\S]*?(?:'''|${EOT})|${DQ}|${SQ})`], ["d", R`@[A-Za-z_][\w.]*`]],
+    kw: words("and as assert async await break class continue def del elif else except finally for from global if import in is lambda match case nonlocal not or pass raise return try while with yield"),
+    bi: words("True False None self cls print len range int str float bool list dict set tuple object isinstance super open enumerate zip map filter sorted reversed min max sum any all abs round type getattr setattr hasattr iter next repr Exception ValueError KeyError TypeError RuntimeError NotImplementedError"),
+    def: words("def class") },
+  js: { tok: [["c", SLASH_CMT], ["s", R`${DQ}|${SQ}|\x60(?:\\[\s\S]|[^\x60\\])*(?:\x60|${EOT})`]],
+    kw: words("async await break case catch class const continue debugger default delete do else export extends finally for from function if import in instanceof let new of return static super switch this throw try typeof var void while with yield interface type enum implements private public protected readonly as"),
+    bi: words("true false null undefined NaN Infinity console window document Promise Array Object String Number Boolean Map Set JSON Math Date Error"), def: words("function class") },
+  clike: { tok: [["c", SLASH_CMT], ["s", R`${DQ}|${SQ}`], ["d", R`@[A-Za-z_][\w.]*`]],
+    kw: words("abstract break case catch class const continue default do else enum extends final finally for func go if implements import interface new package private protected public return static struct super switch this throw throws try var val def object trait match fn let mut impl pub use mod type while yield override sealed"),
+    bi: words("true false null nil int long float double char boolean bool string void String"), def: words("class def fun func fn struct trait interface object") },
+  sql: { ci: true, tok: [["c", R`--[^\n]*|/\*[\s\S]*?(?:\*/|${EOT})`], ["s", SQ], ["y", R`"[^"\n]*"|\x60[^\x60\n]*\x60`]],
+    kw: words("select from where and or not in is null as join left right inner outer full cross on group by order having limit offset union all distinct insert into values update set delete create table view replace with case when then else end over partition window asc desc exists between like ilike cast interval qualify using drop alter add primary key"),
+    bi: words("count sum avg min max row_number rank dense_rank lag lead coalesce nullif date timestamp true false current_date current_timestamp") },
+  sh: { tok: [["c", R`(?:^|(?<=\s))#[^\n]*`], ["s", R`${DQ}|${SQ}`], ["d", R`\$\{?[\w@#?*!]+\}?`]],
+    kw: words("if then else elif fi for while until do done case esac in function return exit local export source set unset readonly shift break continue"),
+    bi: words("echo printf cd ls cat grep sed awk python python3 pip uv make git docker kubectl aws sudo true false") },
+  yaml: { tok: [["c", R`(?:^|(?<=\s))#[^\n]*`], ["y", R`^[ \t-]*[\w.$/-]+(?=[ \t]*:(?:\s|$))`], ["s", R`${DQ}|${SQ}`]], kw: new Set(), bi: words("true false null yes no on off") },
+  json: { tok: [["y", R`${DQ}(?=\s*:)`], ["s", DQ]], kw: new Set(), bi: words("true false null") },
+  ini: { tok: [["c", R`^[ \t]*[#;][^\n]*`], ["y", R`^[ \t]*\[[^\]\n]*\]|^[ \t]*[\w.-]+(?=[ \t]*=)`], ["s", R`${DQ}|${SQ}`]], kw: new Set(), bi: words("true false") },
+};
+const LANG_OF = { py: "python", pyi: "python", python: "python", js: "js", mjs: "js", cjs: "js", jsx: "js", ts: "js", tsx: "js", javascript: "js", typescript: "js",
+  java: "clike", go: "clike", scala: "clike", kt: "clike", kts: "clike", c: "clike", h: "clike", cc: "clike", cpp: "clike", hpp: "clike", cs: "clike", rs: "clike", swift: "clike", groovy: "clike", tf: "clike", rust: "clike",
+  sql: "sql", sh: "sh", bash: "sh", zsh: "sh", shell: "sh", console: "sh", makefile: "sh", dockerfile: "sh", yml: "yaml", yaml: "yaml", json: "json", jsonl: "json", ipynb: "json",
+  toml: "ini", ini: "ini", cfg: "ini", conf: "ini", properties: "ini", md: "", markdown: "", txt: "", rst: "", csv: "" }; // "": plain text
+function langOf(path, text = "") { // by extension or name (Makefile, Dockerfile), else the #! line, else a look at the text
+  const name = String(path || "").split("/").pop().toLowerCase(), ext = name.includes(".") ? name.split(".").pop() : name;
+  if (Object.hasOwn(LANG_OF, ext)) return LANG_OF[ext] || null;
+  const bang = /^#!.*\b(python[\d.]*|node|bash|sh|zsh)\b/.exec(text);
+  if (bang) return bang[1].startsWith("python") ? "python" : bang[1] === "node" ? "js" : "sh";
+  return /^\s*(def |class \w+[:(]|import \w|from [\w.]+ import )/m.test(text.slice(0, 4000)) ? "python" : null;
+}
+function hlLines(text, lang) { // the text as HTML lines, coloured when the language is known
+  const L = LANGS[lang]; if (!L || text.length > 500000) return String(text).split("\n").map(esc); // big files stay plain
+  try { L.re ||= new RegExp(L.tok.map(([, p]) => `(${p})`).join("|") + `|([A-Za-z_$][\\w$]*)|(${NUM})`, L.ci ? "gmi" : "gm"); } catch { L.re = null; } // an engine without lookbehind: plain text
+  const re = L.re; if (!re) return String(text).split("\n").map(esc);
+  const word = L.tok.length + 1, wrap = (cls, w) => w.split("\n").map((p) => (p ? `<span class="tk-${cls}">${esc(p)}</span>` : "")).join("\n");
+  let out = "", last = 0, prev = "", m; re.lastIndex = 0;
+  while ((m = re.exec(text))) {
+    if (!m[0]) { re.lastIndex++; continue; }
+    out += esc(text.slice(last, m.index)); last = re.lastIndex;
+    let i = 1; while (m[i] === undefined) i++;
+    let cls = i < word ? L.tok[i - 1][0] : i === word ? null : "n";
+    if (i === word) { const w = L.ci ? m[0].toLowerCase() : m[0]; cls = L.def?.has(prev) ? "f" : L.kw.has(w) ? "k" : L.bi.has(w) ? "b" : null; prev = w; } else prev = "";
+    out += cls ? wrap(cls, m[0]) : esc(m[0]);
+  }
+  return (out + esc(text.slice(last))).split("\n");
+}
+// A file (or the lines from..to of it) with line numbers and colours; hl = [first, last] line to mark.
+function codeHtml(text, path, o = {}) {
+  const lines = hlLines(text, langOf(path, text)), to = Math.min(o.to || lines.length, lines.length);
+  let h = ""; for (let i = o.from || 1; i <= to; i++) { // hl: the lines a box stands for; marks: line ranges a PR changed
+    const m = o.marks || [], del = m.some(([a, b]) => a === b && a % 1 && Math.floor(a) === i); // [n.5, n.5]: lines deleted after line n
+    const c = `${o.hl && i >= o.hl[0] && i <= o.hl[1] ? "hl" : ""}${m.some(([a, b]) => a !== b || a % 1 === 0 ? i >= a && i <= b : false) ? " chg" : ""}${del ? " del" : ""}`.trim();
+    h += `<div id="L${i}"${c ? ` class="${c}"` : ""}><i>${i}</i>${lines[i - 1] || " "}</div>`;
+  }
+  return `<div class="code">${h}</div>`;
+}
+async function fileHtml(st) {
+  const href = st.href, sha = href.match(/^(?:[\w-]+:)?commit:([0-9a-f]{6,40})/), sib = href.match(sibRe());
+  if (sha) { const r = await fetch("/api/commit/" + sha[1]); return viewHead("commit", sha[1], "") + `<pre class="plain">${esc(await r.text())}</pre>`; }
+  if (sib) {
+    const r = await fetch(`/${sib[1]}/` + href.slice(sib[0].length).replace(/^\/+/, "").replace(/[#:].*$/, "")), t = await r.text();
+    return viewHead(`${sib[1]} repo file`, href, "") + (r.ok && /\.md(#|$)/.test(href) ? `<div class="md">${mdToHtml(t)}</div>` : r.ok ? codeHtml(t, href.replace(/[#:].*$/, "")) : `<p class="muted">${esc(t)}</p>`);
+  }
+  const c = parseCode(href), line = st.line || c.line;
+  if (/\/$/.test(c.path)) return dirHtml({ path: c.path });
+  const r = await fetch("/repo/" + c.path);
+  if (!r.ok && !/\.[\w-]+$/.test(c.path)) return dirHtml({ path: c.path }); // a folder
+  const t = await r.text(), gh = ghUrl(c.path, line);
+  if (line && !st.line) st.line = line; // scroll target for showState
+  const fl = r.ok && /\.(py|java)$/.test(c.path) ? ` <a href="#" data-flow="${esc(c.path)}"${line ? ` data-line="${+line}"` : ""}><b>ƒ</b> ${line ? "inside this function" : "functions"}</a>` : "";
+  const isMd = r.ok && /\.(md|markdown)$/i.test(c.path), view = isMd && (st.raw != null ? !st.raw : !line); // Markdown reads as a page (a link to a line shows the source there); "source" toggles
+  const toggle = isMd ? ` <a href="#" data-mdsrc="${esc(c.path)}" data-raw="${view ? 1 : ""}" data-line="${+line || ""}">${view ? "source" : "preview"}</a>` : "";
+  return viewHead("file", c.path + (line ? ":" + line : ""), (gh ? `<a href="${esc(gh)}" target="_blank" rel="noopener">GitHub ↗</a>` : "") + fl + toggle)
+    + (!r.ok ? `<p class="muted">${esc(t)}</p>` : view ? `<div class="md">${mdToHtml(t)}</div>` : codeHtml(t, c.path));
+}
+async function dirHtml(st) {
+  const p = String(st.path).replace(/\/+$/, ""), gh = ghUrl(p + "/");
+  const r = await fetch("/repo-dir/" + p.split("/").map(encodeURIComponent).join("/"));
+  let d = null; try { d = r.ok ? await r.json() : null; } catch { d = null; }
+  const up = p.includes("/") ? `<div class="dirent"><a href="#" data-dir="${esc(p.split("/").slice(0, -1).join("/"))}">📁 ..</a></div>` : "";
+  const rows = d ? (d.entries || []).map((x) => x.type === "dir" ? `<div class="dirent"><a href="#" data-dir="${esc(p + "/" + x.name)}">📁 ${esc(x.name)}/</a></div>`
+    : `<div class="dirent"><a href="#" data-ref="${esc(p + "/" + x.name)}">📄 ${esc(x.name)}</a> <span class="muted small">${x.size != null ? (x.size > 2048 ? Math.round(x.size / 1024) + " KB" : x.size + " B") : ""}</span></div>`).join("") : "";
+  return viewHead("folder", p + "/", gh ? `<a href="${esc(gh)}" target="_blank" rel="noopener">GitHub ↗</a>` : "")
+    + (!d ? `<p class="muted">Folder not viewable (missing, outside the repo, or the server has no /repo-dir/).</p>` : up + (rows || '<p class="muted">empty</p>'));
+}
 function refreshDrawer() {
+  if (S.dstate?.kind !== "item") return;
   const a = S.drawer; if (!a) return; const e = S.ent[a]; if (!e) return;
   const o = e.obj || {};
   let special = "";
@@ -231,28 +420,52 @@ function refreshDrawer() {
     special = `${o.why ? `<div class="why"><b>Why:</b> ${md(o.why)}</div>` : ""}<div class="section"><a href="#/stories/${esc(e.story)}" data-flash="${esc(o.id)}">Show in story timeline →</a></div>`;
   }
   if (window.drawerSpecial) special += window.drawerSpecial(e) || "";
-  const skip = ["id", "title", "name", "refs", "status", "steps", "summary", "now", "next", "why", "_file", "text", "_frame", "_node"];
+  if (e.flowCode) special += `<div class="section" id="flowcode"><span class="muted small">Reading the code…</span></div>`;
+  const skip = ["id", "title", "name", "refs", "status", "steps", "summary", "now", "next", "why", "_file", "text", "_frame", "_node", "code", "fn"];
   const rel = (S.rel[a] || []).map((r) => S.ent[r.to] ? `<div><span class="muted small" style="display:inline-block;min-width:92px">${esc(r.label)}</span> <a href="#" ${open(r.to)}>${esc(S.ent[r.to].title)}</a> <span class="muted small">${esc(S.ent[r.to].type)}</span> ${pill(S.ent[r.to].status)}</div>` : "").join("");
   const thr = (S.byAnchor[a] || []);
+  const code = codeLinks(a);
   $("#drawer-body").innerHTML = `
-    <div class="muted small">${esc(e.type)} · <span class="mono">${esc(a)}</span></div>
+    <div class="muted small">${esc(e.type)} · <span class="mono">${esc(a)}</span> ${fromPill(o)}</div>
     <h2>${esc(e.title)} ${pill(e.status)} ${e.priority ? ppill(e.priority) : ""}</h2>
+    ${code.length ? `<div class="codelinks">${code.slice(0, 6).map((c) => { const gh = ghUrl(c.path, c.line);
+      return `<div><a href="#" data-codepath="${esc(c.path)}" data-line="${c.line || ""}"><b>&lt;/&gt;</b> ${esc(c.path)}${c.line ? ":" + c.line : ""}</a>${gh ? ` <a class="muted small" href="${esc(gh)}" target="_blank" rel="noopener">GitHub ↗</a>` : ""}${hasPy(a) && c === code[0] ? ` <a href="#" class="small" ${flowAttrs(a)}><b>ƒ</b> ${o.fn ? "inside " + esc(o.fn.split(".").pop()) + "()" : "inside"}</a> <a href="#" class="small" data-xopen="${esc(a)}" title="the same function as a flowchart, opened in place in Explore">⤢ flowchart</a>` : ""}</div>`; }).join("")}</div>` : ""}
     ${special}
     ${fieldsHtml(o, skip)}
     ${asList(o.refs).length ? `<div class="section"><h4>Sources</h4><div class="refs">${asList(o.refs).map(refHtml).join("")}</div></div>` : ""}
     ${rel ? `<div class="section"><h4>Related</h4>${rel}</div>` : ""}
     <div class="section"><h4>Comments (${thr.length})</h4>${thr.map((t) => threadHtml(t, false)).join("")}${composerHtml(a, e.title)}</div>`;
+  if (e.flowCode) showFlowCode(a, e.flowCode);
+}
+// A box inside a function (explore.js loadInside): its function's code under the details, the box's own lines marked and
+// scrolled to, so clicking down a flowchart walks the code beside it.
+const repoFiles = new Map(); // path (@branch) → Promise<text|null>, for this page view
+const codeKey = (path, ref) => (ref ? path + "@" + ref : path);
+async function showFlowCode(a, fc) {
+  const key = codeKey(fc.path, fc.ref);
+  if (!repoFiles.has(key)) repoFiles.set(key, fetch("/repo/" + fc.path + (fc.ref ? "?ref=" + encodeURIComponent(fc.ref) : "")).then((r) => (r.ok ? r.text() : null)).catch(() => null));
+  const t = await repoFiles.get(key), box = $("#flowcode");
+  if (t == null) repoFiles.delete(key); // try again next time
+  if (S.drawer !== a || !box) return; // the drawer moved on
+  const where = `${esc(fc.path)}${fc.to ? `:${+fc.from}–${+fc.to}` : ""}`;
+  box.innerHTML = t == null ? `<span class="muted small">Can't read ${esc(fc.path)}${fc.ref ? " on " + esc(fc.ref) : ""}.</span>`
+    : `<div class="flowcode-h muted small">${fc.name ? esc(fc.name) + "() · " : ""}${fc.ref ? `${where} on <code>${esc(fc.ref)}</code>${fc.marks?.length ? ' · <span class="chg-key">changed lines</span>' : ""}`
+      : `<a href="#" data-codepath="${esc(fc.path)}" data-line="${+(fc.hl || [fc.from])[0]}">${where}</a>`}</div>`
+      + codeHtml(t, fc.path, { from: fc.from, to: fc.to, hl: fc.hl, marks: fc.marks });
+  const ln = box.querySelector(".hl") || box.querySelector(".chg, .del"), dr = $("#drawer");
+  if (ln && S.flowScrolled !== a) S.flowScrolled = a, dr.scrollTop += ln.getBoundingClientRect().top - dr.getBoundingClientRect().top - dr.clientHeight / 3;
 }
 
 // -------------------------------------------------------------------------------------------- views
-const curView = () => (location.hash.replace(/^#\/?/, "").split("!")[0].split("/")[0] || "overview");
-const curParam = () => decodeURIComponent(location.hash.replace(/^#\/?/, "").split("!")[0].split("/").slice(1).join("/") || "");
+const curView = () => hashParts().path.split("/")[0] || "overview";
+const curParam = () => decodeURIComponent(hashParts().path.split("/").slice(1).join("/") || "");
 function nav() {
   const counts = { models: items("models").length, data: items("data").length, stories: items("stories").length, experiments: items("experiments").length,
-    decisions: items("decisions").length, loose: items("loose_ends").filter((x) => x.status !== "done").length,
-    branches: (S.data?.branches?.items || []).filter((b) => /active|idle/.test(b.state)).length || "", tickets: (S.data?.linear?.items || []).filter((t) => t.state_type === "started").length || "" };
+    decisions: items("decisions").length, loose: items("loose_ends").filter((x) => x.status !== "done").length, docs: items("docs").length || "",
+    branches: (S.data?.branches?.items || []).filter((b) => /active|idle/.test(b.state)).length || "", tickets: (S.data?.linear?.items || []).filter((t) => t.state_type === "started").length || "", cloud: window.atlasCloud?.count() || "" };
+  const dataDir = S.data?._scope ? S.data._scope.data_dir : "dashboard/data";
   $("#sidebar").innerHTML = VIEWS.map(([id, ico, label]) => `${id === "stories" || id === "comments" ? '<div class="sep"></div>' : ""}<a href="#/${id}" id="nav-${id}" class="${curView() === id ? "on" : ""}"><span class="ico">${ico}</span>${label}<span class="cnt">${counts[id] ?? ""}</span></a>`).join("")
-    + `<div class="sep"></div><div class="muted small" style="padding:4px 10px">Data: <code>dashboard/data/</code><br>Schema: <a href="#" data-ref="dashboard/SCHEMA.md">SCHEMA.md</a><br><a href="#" data-ref="dashboard/README.md">How to update</a></div>`;
+    + `<div class="sep"></div><div class="muted small" style="padding:4px 10px">Data: ${dataDir ? `<code>${esc(dataDir)}/</code>` : "none at this level"}<br>Schema: <a href="#" data-ref="dashboard/SCHEMA.md">SCHEMA.md</a><br><a href="#" data-ref="dashboard/README.md">How to update</a></div>`;
 }
 function render() {
   if (window.mapCleanup) window.mapCleanup();
@@ -262,7 +475,8 @@ function render() {
   nav(); loadComments();
   const v = curView(), fn = VIEWS_FN[v] || VIEWS_FN.overview;
   $("#main").innerHTML = ""; fn(curParam());
-  const a = location.hash.split("!")[1]; if (a && S.ent[decodeURIComponent(a)]) openDrawer(decodeURIComponent(a), false);
+  const a = safeDecode(hashParts().anchor || ""); // reopen the hash's item unless the drawer already shows it (or a file it linked)
+  if (a && S.ent[a] && !(S.dstate && (a.startsWith("doc:") || S.dstate.kind !== "item" || S.dstate.id === a))) openAnchor(a);
   window.scrollTo(0, 0);
 }
 const head = (title, sub, anchor = null) => `<div class="page-head"><div><h1>${esc(title)} ${anchor ? cnt(anchor) : ""}</h1>${sub ? `<p>${sub}</p>` : ""}</div></div>`;
@@ -283,30 +497,44 @@ VIEWS_FN.overview = () => {
   }).join("");
   const byStatus = {}; items("models").forEach((x) => (byStatus[norm(x.status)] = (byStatus[norm(x.status)] || 0) + 1));
   const loose = items("loose_ends").filter((x) => x.status !== "done" && /P0|P1/.test(x.priority || "")).sort((a, b) => (a.priority || "").localeCompare(b.priority || ""));
-  const stories = items("stories").map((st) => `<div class="card click" ${open("story:" + st.id)}><h3>${esc(st.title)} ${pill(st.status)} ${cnt("story:" + st.id)}</h3><div class="sub">${md(st.now || st.summary || "")}</div></div>`).join("");
+  const stories = items("stories").map((st) => `<div class="card click" ${open("story:" + st.id)}><h3>${esc(st.title)} ${pill(st.status)} ${fromPill(st)} ${cnt("story:" + st.id)}</h3><div class="sub">${md(st.now || st.summary || "")}</div></div>`).join("");
+  const nowNext = (m.now || []).length + (m.next || []).length;
+  const kids = S.scopes.filter((s) => s.parent === S.scope);
   $("#main").innerHTML = `${head(S.cfg.title, md(m.headline || ""))}
-    <div class="muted small" style="margin:-8px 0 14px">updated ${esc(m.updated || "?")} · commit <a href="#" data-ref="commit:${esc(m.commit || "")}"><code>${esc(m.commit || "?")}</code></a></div>
-    ${(S.data.map?.frames || []).length ? `<a class="card click" href="#/map/overview" style="display:flex;gap:18px;align-items:center;margin-bottom:14px;border-color:#3d5a99;background:linear-gradient(90deg,#141d2e,#151b23);text-decoration:none">
+    ${m.updated || m.commit ? `<div class="muted small" style="margin:-8px 0 14px">updated ${esc(m.updated || "?")}${m.commit ? ` · commit <a href="#" data-ref="commit:${esc(m.commit)}"><code>${esc(m.commit)}</code></a>` : ""}</div>` : ""}
+    ${(S.data.map?.frames || []).length ? `<a class="card click mapcta" href="#/map/overview">
       <span style="font-size:34px">▦</span><span><b style="font-size:16px;color:var(--fg)">Architecture map — walk through every component</b><br><span class="muted">${S.data.map.frames.length} frames: the whole system on one page, one frame per area, opened-up drill-downs · ▶ guided walk-throughs · loose ends pinned where they live</span></span><span class="spacer"></span><span class="btn primary">Open the map →</span></a>` : ""}
-    <div class="grid g4">${kpis}</div>
-    <div class="grid g2" style="margin-top:14px">
-      <div class="card"><h3>Now</h3><ul class="clean">${(m.now || []).map((x) => `<li>${md(x)}</li>`).join("")}</ul>
-        <h3 style="margin-top:12px">Next</h3><ol class="clean">${(m.next || []).map((x) => `<li>${md(x)}</li>`).join("")}</ol></div>
-      <div class="card"><h3>Deployed stack <span class="muted small">— what runs by default, stage by stage</span></h3><table class="t">${stack}</table>
-        <div class="legend" style="margin-top:10px">${Object.entries(byStatus).map(([k, v]) => `<span><i style="background:${STATUS_COLOR[k] || "#666"}"></i>${v} ${esc(k)}</span>`).join("")} <a href="#/models">all models →</a></div></div>
-    </div>
+    ${kpis ? `<div class="grid g4">${kpis}</div>` : ""}
+    ${kids.length ? `<h2 style="margin-top:18px">Levels below</h2><div class="grid g3">${kids.map(levelCard).join("")}</div>` : ""}
+    ${nowNext || stack ? `<div class="grid g2" style="margin-top:14px">
+      ${nowNext ? `<div class="card"><h3>Now</h3><ul class="clean">${(m.now || []).map((x) => `<li>${md(x)}</li>`).join("")}</ul>
+        <h3 style="margin-top:12px">Next</h3><ol class="clean">${(m.next || []).map((x) => `<li>${md(x)}</li>`).join("")}</ol></div>` : ""}
+      ${stack ? `<div class="card"><h3>Deployed stack <span class="muted small">— what runs by default, stage by stage</span></h3><table class="t">${stack}</table>
+        <div class="legend" style="margin-top:10px">${Object.entries(byStatus).map(([k, v]) => `<span><i style="background:${STATUS_COLOR[k] || "#666"}"></i>${v} ${esc(k)}</span>`).join("")} <a href="#/models">all models →</a></div></div>` : ""}
+    </div>` : ""}
     <div class="card" id="live-review" style="margin-top:14px"></div>
-    <h2 style="margin-top:22px">Milestones</h2><div id="ms"></div>
-    <h2 style="margin-top:22px">Story arms</h2><div class="grid g3">${stories}</div>
+    ${(m.milestones || []).length ? `<h2 style="margin-top:22px">Milestones</h2><div id="ms"></div>` : ""}
+    ${stories ? `<h2 style="margin-top:22px">Story arms</h2><div class="grid g3">${stories}</div>` : ""}
     <div class="grid g2" style="margin-top:22px">
-      <div class="card"><h3>Top loose ends (P0/P1) <a class="small" href="#/loose">all →</a></h3>${loose.slice(0, 12).map((x) => `<div class="click" style="padding:4px 0;cursor:pointer" ${open("loose:" + x.id)}>${ppill(x.priority)} ${esc(x.title)} <span class="muted small">${esc(x.kind || "")} · ${esc(x.area || "")}</span> ${cnt("loose:" + x.id)}</div>`).join("") || '<span class="muted">none</span>'}</div>
+      <div class="card"><h3>Top loose ends (P0/P1) <a class="small" href="#/loose">all →</a></h3>${loose.slice(0, 12).map((x) => `<div class="click" style="padding:4px 0;cursor:pointer" ${open("loose:" + x.id)}>${ppill(x.priority)} ${esc(x.title)} <span class="muted small">${esc(x.kind || "")} · ${esc(x.area || "")}</span> ${fromPill(x)} ${cnt("loose:" + x.id)}</div>`).join("") || '<span class="muted">none</span>'}</div>
       <div class="card"><h3>Recent commits</h3><div id="gitlog" class="small muted">loading…</div></div>
     </div>
-    <div class="grid g2" style="margin-top:14px"><div class="card"><h3>Where things live</h3>${(m.locations || []).map((l) => `<div style="margin:4px 0"><b>${esc(l.label)}</b> — ${linkify(l.path)} ${l.notes ? `<span class="muted small">${md(l.notes)}</span>` : ""}</div>`).join("")}</div>
+    <div class="grid g2" style="margin-top:14px">${(m.locations || []).length ? `<div class="card"><h3>Where things live</h3>${m.locations.map((l) => `<div style="margin:4px 0"><b>${esc(l.label)}</b> — ${linkify(l.path)} ${l.notes ? `<span class="muted small">${md(l.notes)}</span>` : ""}</div>`).join("")}</div>` : ""}
       <div class="card"><h3>Open comments <a class="small" href="#/comments">inbox →</a></h3>${S.threads.filter((t) => t.status === "open").slice(-6).reverse().map((t) => threadHtml(t, true)).join("") || '<span class="muted">No open comments. Click any item, then write in the drawer.</span>'}</div></div>`;
-  $("#ms").innerHTML = milestonesHtml(m.milestones || []); liveReview($("#live-review"));
-  fetch("/api/git").then((r) => r.json()).then((g) => { $("#gitlog").innerHTML = g.slice(0, 14).map((c) => `<div><a href="#" data-ref="commit:${c.sha}"><code>${c.sha}</code></a> <span class="muted">${c.date}</span> <span style="color:var(--fg2)">${esc(c.subject)}</span></div>`).join(""); }).catch(() => {});
+  if ($("#ms")) $("#ms").innerHTML = milestonesHtml(m.milestones || []); liveReview($("#live-review"));
+  fetch("/api/git").then((r) => r.json()).then((g) => { $("#gitlog").innerHTML = (Array.isArray(g) ? g : []).slice(0, 14).map((c) => `<div><a href="#" data-ref="commit:${c.sha}"><code>${c.sha}</code></a> <span class="muted">${c.date}</span> <span style="color:var(--fg2)">${esc(c.subject)}</span></div>`).join("") || "none at this level"; }).catch(() => { $("#gitlog").textContent = "—"; });
 };
+function levelCard(s) { // a child level, from its own scope.json + meta.json only (/api/scopes): click to switch to it
+  const m = s.summary || {};
+  return `<div class="card click level" data-scope="${esc(s.id)}" title="Open this level">
+    <h3>${esc(s.title)}${m.open_loose ? ` <span class="pill p-P1" title="open loose ends at this level">⚑ ${m.open_loose}</span>` : ""}</h3>
+    <div class="muted small mono">${esc(s.id)}/${m.updated ? " · updated " + esc(m.updated) : ""}</div>
+    ${m.headline ? `<div class="sub" style="margin-top:4px">${md(m.headline)}</div>` : ""}
+    ${(m.now || []).length ? `<h4 style="margin-top:10px">Now</h4><ul class="clean small">${m.now.map((x) => `<li>${md(x)}</li>`).join("")}</ul>` : ""}
+    ${(m.next || []).length ? `<h4 style="margin-top:8px">Next</h4><ul class="clean small">${m.next.map((x) => `<li>${md(x)}</li>`).join("")}</ul>` : ""}
+    ${(m.kpis || []).length ? `<div class="small" style="margin-top:6px">${m.kpis.slice(0, 4).map((k) => `<span class="chip">${esc(k.label)}: <b>${esc(k.value)}</b></span>`).join("")}</div>` : ""}
+    ${(s.children || []).length ? `<div class="muted small" style="margin-top:6px">${s.children.length} level${s.children.length > 1 ? "s" : ""} below</div>` : ""}</div>`;
+}
 async function liveReview(el) {
   if (!el) return; if (!S.cfg.review) { el.remove(); return; }
   try {
@@ -400,14 +628,14 @@ VIEWS_FN.stories = (param) => {
   if (!st) { $("#main").innerHTML = head("Stories", "No stories yet."); return; }
   $("#main").innerHTML = `${head("Stories — the arms of the project", "Each arm is the history of one effort: where it started, what we saw, why we decided what we did, and where it stands now. The chart shows every arm on one time axis (click a dot).")}
     <div class="swim" id="swim"></div>
-    <div class="story-layout"><div class="story-list">${list.map((s) => `<a href="#/stories/${esc(s.id)}" class="${s === st ? "on" : ""}">${esc(s.title)} ${cnt("story:" + s.id)}<div>${pill(s.status)} <span class="n">${(s.steps || []).length} steps</span></div></a>`).join("")}</div>
+    <div class="story-layout"><div class="story-list">${list.map((s) => `<a href="#/stories/${esc(s.id)}" class="${s === st ? "on" : ""}">${esc(s.title)} ${fromPill(s)} ${cnt("story:" + s.id)}<div>${pill(s.status)} <span class="n">${(s.steps || []).length} steps</span></div></a>`).join("")}</div>
     <div>${storyHtml(st)}</div></div>`;
   $("#swim").innerHTML = swimlane(list, st.id);
   const fl = sessionStorage.getItem("atlas.flash"); if (fl) { sessionStorage.removeItem("atlas.flash"); const el = document.getElementById("step-" + fl); if (el) { el.scrollIntoView({ block: "center" }); el.querySelector(".card")?.classList.add("flash"); } }
 };
 function storyHtml(st) {
   const steps = (st.steps || []).slice();
-  return `<div class="card" style="margin-bottom:14px"><h2>${esc(st.title)} ${pill(st.status)} ${cnt("story:" + st.id)} <button class="btn small" ${open("story:" + st.id)}>💬 comment on this arm</button></h2>
+  return `<div class="card" style="margin-bottom:14px"><h2>${esc(st.title)} ${pill(st.status)} ${fromPill(st)} ${cnt("story:" + st.id)} <button class="btn small" ${open("story:" + st.id)}>💬 comment on this arm</button></h2>
       <p style="color:var(--fg2)">${md(st.summary || "")}</p>
       <div class="grid g2">${st.now ? `<div class="card now-box"><h4>Where we are now</h4>${md(st.now)}</div>` : ""}${st.next ? `<div class="card"><h4>Next</h4>${md(st.next)}</div>` : ""}</div>
       ${asList(st.refs).length ? `<div class="refs" style="margin-top:8px">${asList(st.refs).map(refHtml).join("")}</div>` : ""}</div>
@@ -584,7 +812,7 @@ VIEWS_FN.decisions = () => {
   const num = (id) => { const m = String(id).match(/^d(\d+)/i); return m ? +m[1] : 1000; };
   const sorted = ds.slice().sort((a, b) => num(a.id) - num(b.id) || String(a.id).localeCompare(b.id));
   $("#main").innerHTML = `${head("Decisions & rules", "The binding decisions and standing rules. Each card says what was decided and why.")}
-    <div class="grid g2">${sorted.map((d) => `<div class="card click" ${open("decision:" + d.id)}><h3><span class="mono" style="color:var(--accent)">${esc(d.id.toUpperCase())}</span> ${esc(d.title)} ${pill(d.status)} ${cnt("decision:" + d.id)}</h3>
+    <div class="grid g2">${sorted.map((d) => `<div class="card click" ${open("decision:" + d.id)}><h3><span class="mono" style="color:var(--accent)">${esc(d.id.toUpperCase())}</span> ${esc(d.title)} ${pill(d.status)} ${fromPill(d)} ${cnt("decision:" + d.id)}</h3>
       <div class="muted small">${esc(d.date || "")}</div><div style="margin-top:4px">${md(d.decision || "")}</div>${d.why ? `<div class="why small"><b>Why:</b> ${md(d.why)}</div>` : ""}</div>`).join("")}</div>`;
 };
 
@@ -600,7 +828,7 @@ VIEWS_FN.loose = () => {
     const keys = [...new Set(l.map((x) => x[by] || "—"))].sort();
     $("#l-body").innerHTML = keys.map((k) => `<div><div class="group-h" style="margin-top:0"><h3>${by === "priority" ? ppill(k) : esc(S.ent["story:" + k]?.title || k)}</h3><span class="muted small">${l.filter((x) => (x[by] || "—") === k).length}</span></div>
       ${l.filter((x) => (x[by] || "—") === k).sort((a, b) => (a.priority || "").localeCompare(b.priority || "")).map((x) => `<div class="card click" style="margin-bottom:8px;padding:10px 12px" ${open("loose:" + x.id)}>
-        <div>${by !== "priority" ? ppill(x.priority) : ""} <b>${esc(x.title)}</b> ${cnt("loose:" + x.id)}</div><div class="muted small">${esc(x.kind || "")} · ${esc(x.area || "")}${x.status === "done" ? " · done" : ""}</div>
+        <div>${by !== "priority" ? ppill(x.priority) : ""} <b>${esc(x.title)}</b> ${fromPill(x)} ${cnt("loose:" + x.id)}</div><div class="muted small">${esc(x.kind || "")} · ${esc(x.area || "")}${x.status === "done" ? " · done" : ""}</div>
         <div class="small" style="color:var(--fg2);margin-top:3px">${md((x.detail || "").slice(0, 220))}${(x.detail || "").length > 220 ? "…" : ""}</div></div>`).join("")}</div>`).join("");
   };
   draw();
@@ -611,7 +839,7 @@ VIEWS_FN.loose = () => {
 // ---- comments inbox
 VIEWS_FN.comments = () => {
   const open_ = S.threads.filter((t) => t.status === "open"), res = S.threads.filter((t) => t.status !== "open");
-  $("#main").innerHTML = `${head("Comments — talk to Claude", "Comment on any item (open it, write in the drawer) or leave a general note here. Threads live in <code>dashboard/comments.jsonl</code>; at the start of a session Claude runs <code>python3 dashboard/serve.py --inbox</code>, answers, and updates the atlas.")}
+  $("#main").innerHTML = `${head("Comments — talk to Claude", `Comment on any item (open it, write in the drawer) or leave a general note here. Threads live in <code>${esc(commentsPath() || "(no comment store at this level)")}</code>; at the start of a session Claude runs <code>python3 dashboard/serve.py --inbox</code>, answers, and updates the atlas.`)}
     <div class="grid g2"><div><h2>Open (${open_.length})</h2>${open_.slice().reverse().map((t) => threadHtml(t, true)).join("") || '<p class="muted">Nothing open.</p>'}
       <h2 style="margin-top:20px">Resolved (${res.length})</h2>${res.slice().reverse().map((t) => threadHtml(t, true)).join("")}</div>
       <div><div class="card"><h3>New general comment</h3>${composerHtml("general", "the atlas")}</div></div></div>`;
@@ -646,8 +874,18 @@ function wireSearch() {
 // ------------------------------------------------------------------------------------- global events
 document.addEventListener("click", (ev) => {
   const t = ev.target;
+  if (!t.closest("#scope-picker")) $("#scope-menu")?.classList.add("hidden");
   const r = t.closest("[data-ref]"); if (r) { ev.preventDefault(); openRef(r.dataset.ref); return; }
-  const go = t.closest("[data-go]"); if (go) { ev.preventDefault(); location.hash = go.dataset.go; return; }
+  const go = t.closest("[data-go]"); if (go) { ev.preventDefault(); location.hash = withScope(go.dataset.go); return; }
+  const sc = t.closest("[data-scope]"); if (sc) { ev.preventDefault(); switchScope(sc.dataset.scope); return; }
+  const fw = t.closest("[data-flow]"); if (fw) { ev.preventDefault(); ev.stopPropagation(); drawerShow({ kind: "flow", path: fw.dataset.flow, fn: fw.dataset.fn || null, line: fw.dataset.fn ? null : +fw.dataset.line || null }); return; }
+  const xo = t.closest("[data-xopen]"); if (xo) { ev.preventDefault(); ev.stopPropagation(); window.atlasX?.openInExplore(xo.dataset.xopen); return; }
+  const cd = t.closest("[data-code]"); if (cd) { ev.preventDefault(); ev.stopPropagation(); const c = codeLinks(cd.dataset.code)[0]; if (c) openCode(c.path, c.line); return; }
+  const ms = t.closest("[data-mdsrc]"); if (ms) { ev.preventDefault(); drawerShow({ kind: "file", href: ms.dataset.mdsrc, raw: !!ms.dataset.raw, line: +ms.dataset.line || null }); return; }
+  const cp = t.closest("[data-codepath]"); if (cp) { ev.preventDefault(); openCode(cp.dataset.codepath, +cp.dataset.line || null); return; }
+  const dd = t.closest("[data-dir]"); if (dd) { ev.preventDefault(); drawerShow({ kind: "dir", path: dd.dataset.dir }); return; }
+  const dc = t.closest("[data-doc]"); if (dc) { ev.preventDefault(); drawerShow({ kind: "doc", id: dc.dataset.doc }); return; }
+  if (t.closest("[data-expand]")) { ev.preventDefault(); $("#viewer-title").textContent = dlabel(S.dstate); $("#viewer-body").innerHTML = $("#drawer-body").innerHTML; $("#viewer").classList.remove("hidden"); return; }
   const st = t.closest("[data-step]"); if (st) { const [s, p] = st.dataset.step.split("|"); sessionStorage.setItem("atlas.flash", p); if (curView() === "stories" && curParam() === s) render(); else location.hash = "#/stories/" + s; return; }
   const fl = t.closest("[data-flash]"); if (fl) { sessionStorage.setItem("atlas.flash", fl.dataset.flash); }
   const post = t.closest("[data-post]"); if (post) { const c = post.closest(".composer"); S.author = c.querySelector(".author")?.value || S.author; localStorage.setItem("atlas.author", S.author); postComment(post.dataset.post, c.querySelector("textarea").value, null, post.dataset.title); return; }
@@ -658,23 +896,109 @@ document.addEventListener("click", (ev) => {
   if (!t.closest(".search-wrap")) $("#search-results").classList.add("hidden");
 });
 document.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && e.target.tagName === "TEXTAREA") { e.target.closest(".composer")?.querySelector("[data-post],[data-post-reply]")?.click(); } });
+document.addEventListener("keydown", (e) => { // Alt+← / Alt+→ walk the drawer history while it is open (otherwise the browser's own Back)
+  if (!e.altKey || $("#drawer").classList.contains("hidden") || /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)) return;
+  if (e.key === "ArrowLeft" && S.drawerStack.length) { e.preventDefault(); drawerStep(-1); }
+  if (e.key === "ArrowRight" && S.drawerFwd.length) { e.preventDefault(); drawerStep(1); }
+});
+
+// ------------------------------------------------------------------------------------- levels (scopes)
+function switchScope(id) { // a level switch reloads the page (no stale view caches), keeping the current tab
+  $("#scope-menu")?.classList.add("hidden");
+  if (id === S.scope) return;
+  history.replaceState({ ...(history.state || {}), scope: S.scope }, "", location.hash || "#/overview"); // so browser Back returns here
+  history.pushState({ scope: id }, "", withScope("#/" + curView(), id));
+  location.reload();
+}
+function scopeChain() {
+  if (S.data?._scope?.chain) return S.data._scope.chain;
+  const by = Object.fromEntries(S.scopes.map((s) => [s.id, s])), out = [];
+  for (let s = by[S.scope]; s; s = s.parent != null ? by[s.parent] : null) out.unshift({ id: s.id, title: s.title });
+  return out;
+}
+function renderScopePicker() { // breadcrumb (root › repo › sub-folder) + a menu of every level; hidden when there is only one
+  const el = $("#scope-picker"); if (!el) return;
+  if (S.scopes.length < 2) { el.classList.add("hidden"); return; }
+  const chain = scopeChain(), plain = (s) => String(s || "").replace(/[*`]/g, "");
+  el.innerHTML = `${chain.length > 1 ? `<span class="crumbs">${chain.map((c, i) => i < chain.length - 1 ? `<a href="#" data-scope="${esc(c.id)}">${esc(c.title)}</a><span class="sep">›</span>` : `<b>${esc(c.title)}</b>`).join("")}</span>` : ""}
+    <button class="btn ghost small" id="scope-btn" title="All levels">${chain.length > 1 ? "▾" : `Levels (${S.scopes.length}) ▾`}</button>
+    <div id="scope-menu" class="hidden"><div class="muted small" style="padding:4px 10px">Atlas levels</div>${S.scopes.map((s) => `<a href="#" data-scope="${esc(s.id)}" class="${s.id === S.scope ? "on" : ""}" style="padding-left:${10 + 16 * (s.depth || 0)}px">
+      <span class="t">${esc(s.title)}${s.summary?.open_loose ? ` <span class="ol" title="open loose ends">⚑ ${s.summary.open_loose}</span>` : ""}</span>
+      <span class="h">${esc(s.id ? s.id + "/" : "(top)")}${s.summary?.headline ? " · " + esc(plain(s.summary.headline).slice(0, 120)) : ""}</span></a>`).join("")}</div>`;
+  el.classList.remove("hidden");
+  $("#scope-btn").onclick = (e) => { e.stopPropagation(); $("#scope-menu").classList.toggle("hidden"); };
+}
 
 async function boot() {
   $("#drawer-close").onclick = closeDrawer; $("#viewer-close").onclick = () => $("#viewer").classList.add("hidden");
+  $("#drawer-back").onclick = () => drawerStep(-1); $("#drawer-fwd").onclick = () => drawerStep(1);
   $("#viewer").onclick = (e) => { if (e.target.id === "viewer") $("#viewer").classList.add("hidden"); };
   $("#drawer-link").onclick = async () => { try { await navigator.clipboard.writeText(location.href); toast("Link copied"); } catch { toast(location.href); } };
-  $("#inbox-btn").onclick = () => (location.hash = "#/comments");
+  $("#inbox-btn").onclick = () => (location.hash = withScope("#/comments"));
+  // level: from the hash, else from this history entry (browser Back to a top-level URL), else the top
+  S.scope = hashScope() ?? (typeof history.state?.scope === "string" ? history.state.scope : "");
+  try { const r = await fetch("/api/scopes"); if (r.ok) S.scopes = (await r.json()).scopes || []; } catch { /* older server: no levels */ }
+  const unknown = () => { toast(`Unknown level “${S.scope}” — showing the top level`); S.scope = ""; };
+  if (S.scope && S.scopes.length && !S.scopes.some((s) => s.id === S.scope)) unknown();
   try { S.cfg = { ...S.cfg, ...(await (await fetch("/api/config")).json()) }; } catch { /* older server: defaults */ }
+  try {
+    let r = await fetch("/api/data");
+    if (r.status === 404 && S.scope) { unknown(); r = await fetch("/api/data"); S.cfg = { ...S.cfg, ...(await (await fetch("/api/config")).json()) }; }
+    S.data = await r.json();
+  } catch (e) { $("#main").innerHTML = `<div class="card"><h2>Atlas server not reachable</h2><p>Run <code>make atlas</code> (or <code>python3 dashboard/serve.py</code>) and open <a href="http://127.0.0.1:8790">http://127.0.0.1:8790</a>. Opening index.html as a file cannot load data or save comments.</p></div>`; return; }
+  setHash(location.hash || "#/overview");
   S.author = S.author || S.cfg.author || "me"; document.title = S.cfg.title;
   const words = S.cfg.title.split(" "); $(".brand").innerHTML = `<span class="logo">◈</span> ${esc(words.slice(0, -1).join(" "))} <b>${esc(words.slice(-1)[0])}</b>`;
-  try { const r = await fetch("/api/data"); S.data = await r.json(); }
-  catch (e) { $("#main").innerHTML = `<div class="card"><h2>Atlas server not reachable</h2><p>Run <code>make atlas</code> (or <code>python3 dashboard/serve.py</code>) and open <a href="http://127.0.0.1:8790">http://127.0.0.1:8790</a>. Opening index.html as a file cannot load data or save comments.</p></div>`; return; }
   if ((S.data._errors || []).length) console.warn("data errors", S.data._errors);
-  const m = S.data.meta || {}; $("#stamp").textContent = `updated ${m.updated || "?"} · ${m.commit || ""}`;
+  const m = S.data.meta || {}; $("#stamp").textContent = m.updated || m.commit ? `updated ${m.updated || "?"} · ${m.commit || ""}` : "";
+  renderScopePicker();
   buildIndex(); await loadComments(); wireSearch();
-  window.addEventListener("hashchange", () => { const [v] = location.hash.split("!"); if (v !== render._last) { render._last = v; render(); } else { const a = location.hash.split("!")[1]; if (a) openDrawer(decodeURIComponent(a), false); } });
+  window.addEventListener("hashchange", () => {
+    // sticky level: no ?scope= keeps this level (or the history entry's); a different one reloads into it
+    const hs = hashScope(), st = typeof history.state?.scope === "string" ? history.state.scope : null;
+    if ((hs ?? st ?? S.scope) !== S.scope) { location.reload(); return; }
+    setHash(location.hash);
+    const [v] = location.hash.split("!");
+    if (v !== render._last) { render._last = v; render(); } else { const a = hashParts().anchor; if (a && S.ent[safeDecode(a)]) openAnchor(safeDecode(a)); }
+  });
   render._last = location.hash.split("!")[0]; render();
   setInterval(async () => { const before = JSON.stringify(S.threads.map((t) => [t.id, t.status, t.replies.length])); await loadComments();
     if (JSON.stringify(S.threads.map((t) => [t.id, t.status, t.replies.length])) !== before) { refreshDrawer(); if (curView() === "comments") render(); } }, 15000);
 }
 boot();
+
+// ---- resizable side panes: drag the edge of the left menu or of the right drawer; the widths are kept for next time.
+// They are the --sidebar / --drawer variables the layout already uses; on a narrow screen the stacked layout wins.
+(() => {
+  const wide = matchMedia("(min-width: 901px)"), root = document.documentElement.style;
+  const px = (name) => parseInt(getComputedStyle(document.documentElement).getPropertyValue("--" + name)) || 0;
+  const PANES = { sidebar: { min: 140, max: () => 420 }, drawer: { min: 320, max: () => Math.max(320, innerWidth - px("sidebar") - 360) } };
+  const apply = () => {
+    for (const [name, p] of Object.entries(PANES)) {
+      const w = +localStorage.getItem("atlas.w." + name);
+      if (wide.matches && w) root.setProperty("--" + name, Math.min(Math.max(w, p.min), p.max()) + "px"); else root.removeProperty("--" + name);
+    }
+  };
+  for (const name of Object.keys(PANES)) {
+    const grip = document.createElement("div"); grip.id = name + "-grip"; grip.className = "pane-grip"; grip.title = "drag to resize · double-click to reset";
+    grip.addEventListener("pointerdown", (ev) => {
+      ev.preventDefault(); grip.setPointerCapture(ev.pointerId); document.body.classList.add("resizing");
+      let moved = false;
+      const move = (e) => {
+        const p = PANES[name], w = name === "sidebar" ? e.clientX : innerWidth - e.clientX; moved = true;
+        root.setProperty("--" + name, Math.min(Math.max(w, p.min), p.max()) + "px");
+      };
+      const end = () => { // lostpointercapture follows pointerup and pointercancel alike, so a drag never stays stuck
+        grip.removeEventListener("pointermove", move); document.body.classList.remove("resizing");
+        if (!moved) return;
+        localStorage.setItem("atlas.w." + name, px(name));
+        dispatchEvent(new Event("resize")); // canvases that size themselves from the window refit
+      };
+      grip.addEventListener("pointermove", move); grip.addEventListener("lostpointercapture", end, { once: true });
+    });
+    grip.addEventListener("dblclick", () => { localStorage.removeItem("atlas.w." + name); apply(); dispatchEvent(new Event("resize")); });
+    document.body.appendChild(grip);
+  }
+  wide.addEventListener("change", apply); addEventListener("resize", () => { if (wide.matches) apply(); });
+  apply();
+})();

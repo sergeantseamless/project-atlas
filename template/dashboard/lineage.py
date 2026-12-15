@@ -12,13 +12,17 @@ Open loops — what needs managing when many experiments run in parallel:
   needs decision       inconclusive and nothing built on it since;
   parked               held and nothing built on it since (waiting for a trigger: data, a rule, a review).
 """
+
 from __future__ import annotations
 
 import re
 from collections import Counter, defaultdict
 from datetime import date
 
-LOWER_IS_BETTER = re.compile(r"\b(cer|wer|eer|far|frr|error|loss|wrong|silent|latency|p95|p50|nCER|bCER|review rate)\b", re.I)
+LOWER_IS_BETTER = re.compile(
+    r"\b(cer|wer|eer|far|frr|error|loss|wrong|silent|latency|p95|p50|nCER|bCER|review rate)\b",
+    re.I,
+)
 _NUM = re.compile(r"[-+]?\d*\.?\d+")
 
 
@@ -28,7 +32,7 @@ def _num(v) -> float | None:
     if not m:
         return None
     x = float(m.group(0))
-    return x / 100 if "%" in s[m.end():m.end() + 2] and x > 1 else x
+    return x / 100 if "%" in s[m.end() : m.end() + 2] and x > 1 else x
 
 
 def _dk(d: str | None) -> str:
@@ -50,11 +54,25 @@ def build(d: dict) -> dict:
     rows = []
     for x in exps:
         br, si, step = where.get(x["id"], (x.get("branch") or "main", 10_000, None))
-        rows.append({"id": x["id"], "story": x.get("story") or "other", "branch": x.get("branch") or br, "step": step,
-                     "date": _dk(x.get("date")), "title": x.get("title", x["id"]), "outcome": x.get("outcome") or "unknown",
-                     "change": x.get("change"), "criterion": x.get("criterion"), "metrics": x.get("metrics") or [],
-                     "report": x.get("report"), "commit": x.get("commit"), "wandb": x.get("wandb"),
-                     "_si": si, "_o": order[x["id"]]})
+        rows.append(
+            {
+                "id": x["id"],
+                "story": x.get("story") or "other",
+                "branch": x.get("branch") or br,
+                "step": step,
+                "date": _dk(x.get("date")),
+                "title": x.get("title", x["id"]),
+                "outcome": x.get("outcome") or "unknown",
+                "change": x.get("change"),
+                "criterion": x.get("criterion"),
+                "metrics": x.get("metrics") or [],
+                "report": x.get("report"),
+                "commit": x.get("commit"),
+                "wandb": x.get("wandb"),
+                "_si": si,
+                "_o": order[x["id"]],
+            }
+        )
     by_story: dict[str, list[dict]] = defaultdict(list)
     for r in rows:
         by_story[r["story"]].append(r)
@@ -70,13 +88,27 @@ def build(d: dict) -> dict:
                 continue
             earlier = [q for q in rs[:i] if q["date"] <= r["date"]]
             same = [q for q in earlier if q["branch"] == r["branch"]]
-            pick = next((q for q in reversed(same) if q["outcome"] == "adopted"), None) or (same[-1] if same else None)
+            pick = next(
+                (q for q in reversed(same) if q["outcome"] == "adopted"), None
+            ) or (same[-1] if same else None)
             if pick is None and r["branch"] != "main":
                 main = [q for q in earlier if q["branch"] == "main"]
-                pick = next((q for q in reversed(main) if q["outcome"] == "adopted"), None) or (main[-1] if main else None)
-            r["parent"], r["basis"] = (pick["id"], "inferred") if pick else (None, "root")
-    for sid, rs in by_story.items():  # a parent always comes before its child (dates can be month-only)
-        changed, budget = True, len(rs) ** 2 + 1  # bounded: a cycle (reported by check) must not hang the build
+                pick = next(
+                    (q for q in reversed(main) if q["outcome"] == "adopted"), None
+                ) or (main[-1] if main else None)
+            r["parent"], r["basis"] = (
+                (pick["id"], "inferred") if pick else (None, "root")
+            )
+    for (
+        sid,
+        rs,
+    ) in (
+        by_story.items()
+    ):  # a parent always comes before its child (dates can be month-only)
+        changed, budget = (
+            True,
+            len(rs) ** 2 + 1,
+        )  # bounded: a cycle (reported by check) must not hang the build
         while changed and budget > 0:
             changed, budget = False, budget - 1
             pos = {r["id"]: i for i, r in enumerate(rs)}
@@ -102,7 +134,14 @@ def build(d: dict) -> dict:
             loop = "parked"
         r["loop"] = loop
         r["age_days"] = _age(r["date"], today)
-        km = next(((m.get("name"), _num(m.get("value")), m.get("value")) for m in r["metrics"] if _num(m.get("value")) is not None), None)
+        km = next(
+            (
+                (m.get("name"), _num(m.get("value")), m.get("value"))
+                for m in r["metrics"]
+                if _num(m.get("value")) is not None
+            ),
+            None,
+        )
         r["key"] = {"name": km[0], "value": km[1], "text": km[2]} if km else None
         r.pop("_si", None)
         r.pop("_o", None)
@@ -117,35 +156,82 @@ def build(d: dict) -> dict:
         if "main" in branches:
             branches.remove("main")
             branches.insert(0, "main")
-        names = Counter(m.get("name") for r in rs for m in r["metrics"] if _num(m.get("value")) is not None)
+        names = Counter(
+            m.get("name")
+            for r in rs
+            for m in r["metrics"]
+            if _num(m.get("value")) is not None
+        )
         key = names.most_common(1)[0][0] if names else None
         frontier = []
-        if key and names[key] >= 4:  # fewer points rarely share one eval split: no frontier
+        if (
+            key and names[key] >= 4
+        ):  # fewer points rarely share one eval split: no frontier
             lower = bool(LOWER_IS_BETTER.search(key))
             best = None
             for r in rs:
-                v = next((_num(m.get("value")) for m in r["metrics"] if m.get("name") == key), None)
+                v = next(
+                    (
+                        _num(m.get("value"))
+                        for m in r["metrics"]
+                        if m.get("name") == key
+                    ),
+                    None,
+                )
                 if v is None:
                     continue
-                if r["outcome"] != "abandoned" and (best is None or (v < best if lower else v > best)):
+                if r["outcome"] != "abandoned" and (
+                    best is None or (v < best if lower else v > best)
+                ):
                     best = v
-                frontier.append({"id": r["id"], "date": r["date"], "value": v, "best": best, "outcome": r["outcome"]})
-        arms.append({"id": sid, "title": st.get("title", sid), "status": st.get("status"), "home": st.get("home"),
-                     "branches": branches, "rows": [r["id"] for r in rs],
-                     "counts": dict(Counter(r["outcome"] for r in rs)), "first": rs[0]["date"], "last": rs[-1]["date"],
-                     "open": sum(1 for r in rs if r["loop"]), "key": key,
-                     "lower_is_better": bool(key and LOWER_IS_BETTER.search(key)), "frontier": frontier})
+                frontier.append(
+                    {
+                        "id": r["id"],
+                        "date": r["date"],
+                        "value": v,
+                        "best": best,
+                        "outcome": r["outcome"],
+                    }
+                )
+        arms.append(
+            {
+                "id": sid,
+                "title": st.get("title", sid),
+                "status": st.get("status"),
+                "home": st.get("home"),
+                "branches": branches,
+                "rows": [r["id"] for r in rs],
+                "counts": dict(Counter(r["outcome"] for r in rs)),
+                "first": rs[0]["date"],
+                "last": rs[-1]["date"],
+                "open": sum(1 for r in rs if r["loop"]),
+                "key": key,
+                "lower_is_better": bool(key and LOWER_IS_BETTER.search(key)),
+                "frontier": frontier,
+            }
+        )
     arms.sort(key=lambda a: a["last"], reverse=True)
     n = len(rows)
-    coverage = {k: sum(1 for r in rows if r.get(k)) for k in ("report", "commit", "wandb")}
+    coverage = {
+        k: sum(1 for r in rows if r.get(k)) for k in ("report", "commit", "wandb")
+    }
     stated = sum(1 for r in rows if r["basis"] == "stated")
-    return {"rows": rows, "arms": arms, "total": n, "coverage": coverage, "stated_parents": stated,
-            "open": Counter(r["loop"] for r in rows if r["loop"])}
+    return {
+        "rows": rows,
+        "arms": arms,
+        "total": n,
+        "coverage": coverage,
+        "stated_parents": stated,
+        "open": Counter(r["loop"] for r in rows if r["loop"]),
+    }
 
 
 def _age(d: str, today: str) -> int | None:
     try:
-        return (date.fromisoformat(today) - date.fromisoformat(d if len(d) == 10 else (d + "-15")[:10])).days
+        return (
+            date.fromisoformat(today)
+            - date.fromisoformat(d if len(d) == 10 else (d + "-15")[:10])
+        ).days
     except ValueError:
         return None
 
@@ -157,7 +243,7 @@ def check(lin: dict) -> tuple[list[str], list[str]]:
         p = r.get("parent")
         if p and p not in ids:
             errors.append(f"experiments: {r['id']} parent {p} unknown")
-        elif p and ids[p]["date"][:len(r["date"])] > r["date"][:len(ids[p]["date"])]:
+        elif p and ids[p]["date"][: len(r["date"])] > r["date"][: len(ids[p]["date"])]:
             warnings.append(f"experiments: {r['id']} parent {p} is dated after it")
         seen, cur = set(), r["id"]
         while cur:
