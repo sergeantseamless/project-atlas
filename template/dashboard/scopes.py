@@ -210,8 +210,13 @@ def discover(root: Path, max_depth: int = 5) -> dict[str, Scope]:
     """Find every scope under `root` (pre-order, children sorted by id). Skips dot-dirs and SKIP_DIRS."""
     root = Path(root).expanduser().resolve()
     found: dict[str, Scope] = {}
+    seen: set[str] = set()  # real paths walked, so a symlink loop or a repeated target is walked once
 
     def walk(d: Path, level: int) -> None:
+        real = os.path.realpath(d)
+        if real in seen:
+            return
+        seen.add(real)
         try:
             with os.scandir(d) as it:
                 entries = sorted(it, key=lambda e: e.name)
@@ -224,7 +229,8 @@ def discover(root: Path, max_depth: int = 5) -> dict[str, Scope]:
             return
         for e in entries:
             if (
-                e.is_dir(follow_symlinks=False)
+                # a symlink to a folder counts, so one --root can gather repos that live elsewhere
+                e.is_dir(follow_symlinks=True)
                 and not e.name.startswith(".")
                 and e.name not in SKIP_DIRS
             ):
