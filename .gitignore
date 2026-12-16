@@ -1,3 +1,6 @@
 __pycache__/
 *.pyc
 .DS_Store
+# Project Atlas local caches (if the importers are run inside this checkout)
+**/docs_cache/
+**/cloud_cache/

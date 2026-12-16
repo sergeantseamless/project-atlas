@@ -36,7 +36,7 @@ Docs/handoffs written by agents are secondary: use them to find raw sources, the
 
 ## What shows it is right — other than the builder or the user
 - **The repo itself**: `make atlas-verify` (0 problems; mutation-test it once by planting a wrong status + missing ref).
-- **The test suite**: `tests/test_atlas.py` (projection invariants, plan rules, budget, lineage cycles, CLI, drift).
+- **The test suite**: `dashboard/tests/test_atlas.py` (projection invariants, plan rules, budget, lineage cycles, CLI, drift).
 - **The browser**: a random walk of 40 open/close/lens actions with 0 dangling arrows and no box over budget; 0 console errors on every tab.
 - **A cold reader**: a fresh agent with only the page URL answers `reader_test.json`; scored against raw-source answers.
 
